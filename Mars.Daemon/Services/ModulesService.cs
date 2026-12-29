@@ -1,23 +1,23 @@
-using System;
-using System.Collections.Generic;
-using System.IO;
 using System.IO.Compression;
-using System.Linq;
-using System.Net.Http;
 using System.Runtime.InteropServices;
 using System.Text.Json;
-using System.Threading.Tasks;
 using Mars.Shared.Models;
 
 namespace Mars.Daemon.Services;
 
 public class ModulesService
 {
+    private const string StagingPrefix = "__mars-install-";
+    private static readonly HttpClient Marketplace = new();
     private readonly DaemonConfigService _config;
+    private readonly HttpClient _marketplace;
 
-    public ModulesService(DaemonConfigService config)
+    public ModulesService(DaemonConfigService config) : this(config, Marketplace) { }
+
+    internal ModulesService(DaemonConfigService config, HttpClient marketplace)
     {
         _config = config;
+        _marketplace = marketplace;
     }
 
     public List<ModuleInfo> GetModules()
@@ -33,6 +33,7 @@ public class ModulesService
         var directories = Directory.GetDirectories(modulesDir);
         foreach (var dir in directories)
         {
+            if (Path.GetFileName(dir).StartsWith(StagingPrefix, StringComparison.OrdinalIgnoreCase)) continue;
             var manifestPath = Path.Combine(dir, "manifest.json");
             if (!File.Exists(manifestPath)) continue;
 
@@ -59,9 +60,9 @@ public class ModulesService
 
     public bool DeleteModule(string packageName)
     {
-        if (string.IsNullOrWhiteSpace(packageName) || packageName.Contains("..") || packageName.Contains("/") || packageName.Contains("\\"))
+        if (!IsPackageName(packageName))
         {
-            Console.WriteLine("[ModulesService] Invalid package name for deletion.");
+            Console.Error.WriteLine("[ModulesService] Invalid package name for deletion.");
             return false;
         }
 
@@ -87,23 +88,23 @@ public class ModulesService
 
     public async Task<bool> InstallModulesAsync(IEnumerable<string> packageNames, CancellationToken cancellationToken = default)
     {
-        var packagesToInstall = packageNames?.ToList() ?? new List<string>();
-        if (!packagesToInstall.Any())
+        var packagesToInstall = packageNames.ToList();
+        if (packagesToInstall.Count == 0)
             return true;
 
         const string repoZipUrl = "https://github.com/TheVekT/mars-hub/archive/refs/heads/main.zip";
-        var tempZipPath = Path.GetTempFileName();
-        var tempExtractPath = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
+        var workspace = Directory.CreateTempSubdirectory("mars-marketplace-").FullName;
+        var tempZipPath = Path.Combine(workspace, "modules.zip");
+        var tempExtractPath = Path.Combine(workspace, "extracted");
 
         bool allSuccess = true;
 
         try
         {
             using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
-            using (var httpClient = new HttpClient())
             {
-                deadline.CancelAfter(httpClient.Timeout);
-                await using var source = await httpClient.GetStreamAsync(repoZipUrl, deadline.Token);
+                deadline.CancelAfter(_marketplace.Timeout);
+                await using var source = await _marketplace.GetStreamAsync(repoZipUrl, deadline.Token);
                 await using var destination = File.Create(tempZipPath);
                 await source.CopyToAsync(destination, deadline.Token);
             }
@@ -121,7 +122,7 @@ public class ModulesService
             foreach (var packageName in packagesToInstall)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (string.IsNullOrWhiteSpace(packageName) || packageName.Contains("..") || packageName.Contains("/") || packageName.Contains("\\"))
+                if (!IsPackageName(packageName))
                 {
                     Console.WriteLine($"[ModulesService] Invalid package name: {packageName}");
                     allSuccess = false;
@@ -140,19 +141,9 @@ public class ModulesService
 
                 try
                 {
-                    if (Directory.Exists(targetModuleDir))
-                    {
-                        Directory.Delete(targetModuleDir, recursive: true);
-                    }
-
-                    if (!Directory.Exists(_config.ModulesDirectory))
-                    {
-                        Directory.CreateDirectory(_config.ModulesDirectory);
-                    }
-
-                    CopyDirectory(sourceModuleDir, targetModuleDir);
+                    ReplaceModule(sourceModuleDir, targetModuleDir, cancellationToken);
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
                 {
                     Console.WriteLine($"[ModulesService] Failed to install module '{packageName}': {ex.Message}");
                     allSuccess = false;
@@ -166,32 +157,78 @@ public class ModulesService
         }
         finally
         {
-            try
-            {
-                if (File.Exists(tempZipPath)) File.Delete(tempZipPath);
-                if (Directory.Exists(tempExtractPath)) Directory.Delete(tempExtractPath, recursive: true);
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"[ModulesService] Warning: Failed to clean up temporary files: {ex.Message}");
-            }
+            DeleteWorkspace(workspace);
         }
 
         return allSuccess;
     }
 
-    private void CopyDirectory(string sourceDir, string destDir)
-    {
-        Directory.CreateDirectory(destDir);
+    private static bool IsPackageName(string? name) =>
+        !string.IsNullOrWhiteSpace(name) && name != "." && !name.EndsWith('.') && !name.EndsWith(' ') &&
+        !name.StartsWith(StagingPrefix, StringComparison.OrdinalIgnoreCase) &&
+        !name.Contains("..") && !name.Contains('\\') && name.IndexOfAny(Path.GetInvalidFileNameChars()) < 0;
 
-        foreach (var file in Directory.GetFiles(sourceDir))
+    internal static void ReplaceModule(string source, string target, CancellationToken cancellationToken)
+    {
+        var workspace = Path.Combine(Path.GetDirectoryName(target)!, StagingPrefix + Guid.NewGuid().ToString("N"));
+        var staged = Path.Combine(workspace, "new");
+        var backup = Path.Combine(workspace, "previous");
+        bool preserveBackup = false;
+        try
         {
-            File.Copy(file, Path.Combine(destDir, Path.GetFileName(file)), true);
+            CopyDirectory(source, staged, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (Directory.Exists(target))
+            {
+                Directory.Move(target, backup);
+                preserveBackup = true;
+            }
+
+            try
+            {
+                Directory.Move(staged, target);
+            }
+            catch when (preserveBackup)
+            {
+                Directory.Move(backup, target);
+                preserveBackup = false;
+                throw;
+            }
+
+            preserveBackup = false;
+        }
+        finally
+        {
+            if (preserveBackup)
+                Console.Error.WriteLine($"[ModulesService] Could not restore the previous module. Backup retained at '{backup}'.");
+            else
+                DeleteWorkspace(workspace);
+        }
+    }
+
+    private static void CopyDirectory(string source, string destination, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        Directory.CreateDirectory(destination);
+        foreach (var file in Directory.EnumerateFiles(source))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            File.Copy(file, Path.Combine(destination, Path.GetFileName(file)));
         }
 
-        foreach (var directory in Directory.GetDirectories(sourceDir))
+        foreach (var directory in Directory.EnumerateDirectories(source))
+            CopyDirectory(directory, Path.Combine(destination, Path.GetFileName(directory)), cancellationToken);
+    }
+
+    private static void DeleteWorkspace(string workspace)
+    {
+        try
         {
-            CopyDirectory(directory, Path.Combine(destDir, Path.GetFileName(directory)));
+            if (Directory.Exists(workspace)) Directory.Delete(workspace, recursive: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine($"[ModulesService] Could not remove '{workspace}': {ex.Message}");
         }
     }
 
@@ -226,62 +263,30 @@ public class ModulesService
 
     private HashSet<string> GetDisabledModules()
     {
-        var disabledModules = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         try
         {
-            var modulesStr = _config.GetPythonArg("--disabled-modules", string.Empty);
-            if (!string.IsNullOrWhiteSpace(modulesStr))
-            {
-                var modules = modulesStr.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-                foreach (var m in modules)
-                {
-                    disabledModules.Add(m.Trim());
-                }
-            }
+            var arguments = _config.GetPythonArgs();
+            var disabled = DaemonConfigService.ReadPythonArgValues(arguments, "--disabled-modules") ?? [];
+            return new HashSet<string>(disabled, StringComparer.OrdinalIgnoreCase);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
-            Console.WriteLine($"[ModulesService] Failed to read disabled modules: {ex.Message}");
+            Console.Error.WriteLine($"[ModulesService] Failed to read disabled modules: {ex.GetType().Name}");
+            return new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         }
-
-        return disabledModules;
     }
 
 
     public bool SetModuleState(ModuleInfo moduleInfo)
     {
-        if (moduleInfo == null || string.IsNullOrWhiteSpace(moduleInfo.PackageName))
+        if (moduleInfo == null || !IsPackageName(moduleInfo.PackageName) || moduleInfo.PackageName.StartsWith('-'))
             return false;
-
-        var disabledModules = GetDisabledModules();
-        var isCurrentlyDisabled = disabledModules.Contains(moduleInfo.PackageName);
-
-        if (moduleInfo.IsDisabled == isCurrentlyDisabled)
-            return true;
-
-        if (moduleInfo.IsDisabled)
-        {
-            disabledModules.Add(moduleInfo.PackageName);
-        }
-        else
-        {
-            disabledModules.Remove(moduleInfo.PackageName);
-        }
 
         try
         {
-            bool success;
-            if (disabledModules.Count > 0)
-            {
-                var modulesStr = string.Join(" ", disabledModules);
-                success = _config.SetPythonArg("--disabled-modules", modulesStr);
-            }
-            else
-            {
-                success = _config.RemovePythonArg("--disabled-modules");
-            }
-
-            return success;
+            var disabled = GetDisabledModules();
+            bool changed = moduleInfo.IsDisabled ? disabled.Add(moduleInfo.PackageName) : disabled.Remove(moduleInfo.PackageName);
+            return !changed || _config.SetDisabledModules(disabled);
         }
         catch (Exception ex)
         {

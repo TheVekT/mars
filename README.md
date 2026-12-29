@@ -46,8 +46,8 @@ For advanced users who prefer standalone binaries without automated installation
 
 MARS features an official [Module Marketplace (MARS Hub)](https://github.com/TheVekT/mars-hub) where you can discover and install additional modules to extend the system's capabilities.
 
-- **Direct Installation:** Browse and install modules directly from the MARS UI.
-- **Contribute:** Add your own Python-based modules to the marketplace to share with others.
+- **Direct Installation:** Browse and install modules directly from the MARS UI. Module upgrades stage the new files before replacing the installed version.
+- **Contribute:** Add your own Python-based modules to the marketplace to share with others. The server checks declared package versions and environment markers before invoking pip.
 
 ## Development
 
@@ -61,7 +61,9 @@ python -m pip install -r requirements.txt
 python -m unittest discover -s tests -v
 ```
 
-`Mars.UI` and `Mars.CLI` manage the local `Mars.Daemon` through shared IPC contracts in `Mars.Shared`. The daemon supervises the Python server, which owns HTTP/WebSocket routing and Python module discovery. Run the daemon from a native package when developing UI/CLI features that require a live server.
+`Mars.UI` and `Mars.CLI` manage the local `Mars.Daemon` through shared IPC contracts in `Mars.Shared`. Status and stop requests remain available during module installation. If another command returns a busy response, retry it after the current operation finishes. The daemon marks the Python server as running only after it binds its listening socket. Run the daemon from a native package when developing UI/CLI features that require a live server.
+
+The `[Server.Params]` section in `server.conf` stores a JSON array of Python arguments. Legacy command-line entries are still accepted and are converted on the next edit. Update server settings through the UI or CLI so that values such as passwords containing spaces remain single arguments.
 
 ## Native packages
 

@@ -2,10 +2,11 @@ import io
 import json
 import logging
 import os
+import socket
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import asynccontextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import call, patch
@@ -50,27 +51,38 @@ class ServerCommandTests(unittest.TestCase):
         original_handlers = logging.getLogger().handlers.copy()
         original_level = logging.getLogger().level
         stdout, stderr = io.StringIO(), io.StringIO()
+        pidfile.touch()
+        original_file = pidfile.stat()
         state = None
 
-        def fail_during_run():
+        @asynccontextmanager
+        async def lifespan(_):
+            self.assertEqual(pidfile.read_bytes(), b"")
+            yield
+
+        async def fail_during_run(process):
             nonlocal state
-            self.assertEqual(pidfile.read_text(encoding="ascii"), str(os.getpid()))
-            state = server.app.state
-            self.assertIs(state.uvicorn_server, process)
-            raise RuntimeError("server stopped unexpectedly")
+            try:
+                self.assertTrue(process.servers[0].is_serving())
+                self.assertEqual(pidfile.read_bytes(), f"{os.getpid()}\n".encode("ascii"))
+                self.assertTrue(os.path.samestat(pidfile.stat(), original_file))
+                state = server.app.state
+                self.assertIs(state.uvicorn_server, process)
+                raise RuntimeError("server stopped unexpectedly")
+            finally:
+                await process.shutdown()
 
         with (
             redirect_stdout(stdout),
             redirect_stderr(stderr),
-            patch.object(sys, "argv", ["server.py", "--pid-file", str(pidfile)]),
+            patch.object(sys, "argv", ["server.py", "--host", "127.0.0.1", "--port", "0", "--pid-file", str(pidfile)]),
             patch.object(server, "LOG_FILE", logfile),
             patch.object(server, "elevate_privileges"),
             patch.object(server, "load_modules"),
             patch.object(server, "app"),
-            patch.object(server.uvicorn, "Server") as server_type,
+            patch.object(server, "lifespan", lifespan),
+            patch.object(server.uvicorn.Server, "main_loop", autospec=True, side_effect=fail_during_run),
         ):
-            process = server_type.return_value
-            process.run.side_effect = fail_during_run
             with self.assertRaisesRegex(RuntimeError, "stopped unexpectedly"):
                 server.main()
             self.assertIs(sys.stdout, stdout)
@@ -82,6 +94,84 @@ class ServerCommandTests(unittest.TestCase):
         self.assertEqual(logging.getLogger().level, original_level)
         self.assertIn("Starting MARS server", logfile.read_text(encoding="utf-8"))
         logfile.unlink()
+
+    def test_bind_failure_does_not_publish_pid(self):
+        pidfile = self.workdir / "server.pid"
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            port = str(listener.getsockname()[1])
+            with (
+                patch.object(sys, "argv", ["server.py", "--host", "127.0.0.1", "--port", port, "--pid-file", str(pidfile)]),
+                patch.object(server, "LOG_FILE", self.workdir / "server.log"),
+                patch.object(server, "elevate_privileges"),
+                patch.object(server, "load_modules"),
+                patch.object(server, "app"),
+                patch.object(Path, "write_text") as write_pid,
+                self.assertLogs("uvicorn.error", level="ERROR"),
+            ):
+                with self.assertRaises(SystemExit) as exit_status:
+                    server.main()
+
+        self.assertEqual(exit_status.exception.code, 1)
+        write_pid.assert_not_called()
+        self.assertFalse(pidfile.exists())
+
+    def _installed_distribution(self, name, version, *fields):
+        metadata = self.workdir / f"{name.replace('-', '_')}-{version}.dist-info"
+        metadata.mkdir()
+        (metadata / "METADATA").write_text(
+            "\n".join(["Metadata-Version: 2.3", f"Name: {name}", f"Version: {version}", *fields, ""]),
+            encoding="utf-8",
+        )
+
+    def test_requirements_use_installed_versions_and_environment_markers(self):
+        self._installed_distribution("mars-demo", "2.4")
+        module = self.workdir / "module.py"
+        mismatch = 'Mars-Demo >= 3; python_version >= "3.12"'
+        missing = "mars-demo-missing"
+        direct = "Mars-Demo @ https://example.invalid/demo.whl"
+        requirements = [
+            "MARS_Demo", "MARS.Demo ~= 2.4, != 2.4.1", "mars-demo==2.4.*",
+            'mars-demo-skipped; python_version < "3"', mismatch, missing, direct, "not a requirement",
+        ]
+        module.write_text(f"__requirements__ = {requirements!r}", encoding="utf-8")
+
+        with (
+            patch.object(sys, "path", [str(self.workdir), *sys.path]),
+            patch.object(server.subprocess, "check_call") as pip,
+            self.assertLogs("MARS", level="ERROR") as logs,
+        ):
+            server.install_module_dependencies(self.workdir)
+
+        self.assertEqual(pip.call_args_list, [
+            call([sys.executable, "-m", "pip", "install", req, "--quiet"], stdout=server.subprocess.DEVNULL)
+            for req in sorted([mismatch, missing, direct])
+        ])
+        self.assertIn("Invalid module requirement 'not a requirement'", "\n".join(logs.output))
+
+    def test_extras_only_skip_pip_if_selected_dependencies_are_satisfied(self):
+        self._installed_distribution(
+            "mars-demo", "2.4", "Provides-Extra: with-disk", "Provides-Extra: with-network",
+            'Requires-Dist: mars-demo-disk>=1; extra == "with-disk"',
+            'Requires-Dist: mars-demo-network>=1; extra == "with-network"',
+        )
+        self._installed_distribution("mars-demo-disk", "1.0")
+        self._installed_distribution("mars-demo-network", "0.9")
+        unsatisfied = "mars-demo[with-network]"
+        (self.workdir / "module.py").write_text(
+            f"__requirements__ = {['mars-demo[With_Disk]>=2', unsatisfied]!r}", encoding="utf-8",
+        )
+
+        with (
+            patch.object(sys, "path", [str(self.workdir), *sys.path]),
+            patch.object(server.subprocess, "check_call") as pip,
+        ):
+            server.install_module_dependencies(self.workdir)
+
+        pip.assert_called_once_with(
+            [sys.executable, "-m", "pip", "install", unsatisfied, "--quiet"], stdout=server.subprocess.DEVNULL,
+        )
 
     def test_missing_modules_directory_is_not_created_during_discovery(self):
         with patch.object(server, "CURRENT_DIR", self.workdir):

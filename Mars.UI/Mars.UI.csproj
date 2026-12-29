@@ -33,6 +33,7 @@
     </ItemGroup>
 
     <ItemGroup>
+      <InternalsVisibleTo Include="Mars.Tests" />
       <ProjectReference Include="..\Mars.Shared\Mars.Shared.csproj" />
     </ItemGroup>
 

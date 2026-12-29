@@ -21,8 +21,20 @@ if CURRENT_DIR not in sys.path:
 import uvicorn
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from mars.core.http.security import verify_auth_token
 
+try:
+    from packaging.requirements import InvalidRequirement, Requirement
+    from packaging.utils import canonicalize_name
+    from packaging.version import InvalidVersion
+except ModuleNotFoundError as exc:
+    if exc.name != "packaging":
+        raise
+    # The pinned Linux runtime only ships pip's vendored copy.
+    from pip._vendor.packaging.requirements import InvalidRequirement, Requirement
+    from pip._vendor.packaging.utils import canonicalize_name
+    from pip._vendor.packaging.version import InvalidVersion
+
+from mars.core.http.security import verify_auth_token
 from mars.core.http.registry import registry
 from mars.core.websocket.registry import ws_registry
 
@@ -128,6 +140,40 @@ def elevate_privileges():
         args = ['sudo', sys.executable] + sys.argv
         os.execlpe('sudo', *args, os.environ)
 
+def _requirement_is_installed(requirement: Requirement, checked: set) -> bool:
+    if requirement.url is not None:
+        # A matching name and version do not establish the requested source.
+        return False
+    try:
+        dist = importlib.metadata.distribution(requirement.name)
+        if requirement.specifier and not requirement.specifier.contains(dist.version, prereleases=True):
+            return False
+    except (importlib.metadata.PackageNotFoundError, InvalidVersion, TypeError):
+        return False
+
+    if not requirement.extras:
+        return True
+    extras = frozenset(map(canonicalize_name, requirement.extras))
+    key = (canonicalize_name(requirement.name), extras)
+    if key in checked:
+        return True
+    checked.add(key)
+    if not extras.issubset(map(canonicalize_name, dist.metadata.get_all("Provides-Extra") or ())):
+        return False
+
+    for raw in dist.requires or ():
+        try:
+            dependency = Requirement(raw)
+        except InvalidRequirement:
+            return False
+        if dependency.marker is None or any(
+            dependency.marker.evaluate({"extra": extra}) for extra in extras | {""}
+        ):
+            if not _requirement_is_installed(dependency, checked):
+                return False
+    return True
+
+
 def install_module_dependencies(module_dir: Path):
     """Install dependencies declared anywhere inside a module package."""
     requirements = set()
@@ -150,14 +196,17 @@ def install_module_dependencies(module_dir: Path):
                                 for elt in node.value.elts:
                                     if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
                                         requirements.add(elt.value)
-    if not requirements:
-        return
     for req in sorted(requirements):
         try:
-            importlib.metadata.version(req)
+            requirement = Requirement(req)
+        except InvalidRequirement as exc:
+            logger.error("Invalid module requirement %r: %s", req, exc)
             continue
-        except importlib.metadata.PackageNotFoundError:
-            logger.info(f"Installing missing library '{req}'...")
+        if requirement.marker is not None and not requirement.marker.evaluate({"extra": ""}):
+            continue
+        if _requirement_is_installed(requirement, set()):
+            continue
+        logger.info(f"Installing unsatisfied requirement '{req}'...")
         try:
             subprocess.check_call([sys.executable, "-m", "pip", "install", req, "--quiet"], stdout=subprocess.DEVNULL)
             logger.info(f"Library '{req}' installed successfully.")
@@ -249,6 +298,22 @@ def create_app(auth_token: str = "") -> FastAPI:
 app = create_app()
 
 
+class _PidFileServer(uvicorn.Server):
+    def __init__(self, config: uvicorn.Config, pid_path: Path):
+        super().__init__(config)
+        self.pid_path = pid_path
+
+    async def startup(self, sockets=None):
+        await super().startup(sockets=sockets)
+        if self.started and not self.should_exit:
+            try:
+                # Write in place to retain the ACL on the Windows launcher's file.
+                self.pid_path.write_text(f"{os.getpid()}\n", encoding="ascii", newline="\n")
+            except OSError:
+                await self.shutdown(sockets=sockets)
+                raise
+
+
 def main():
     """Run the server CLI entry point."""
     parser = argparse.ArgumentParser(description="MARS Server Daemon")
@@ -273,13 +338,12 @@ def main():
         global app
         app = create_app(auth_token=args.password)
         config = uvicorn.Config(app, host=args.host, port=args.port, log_config=None, ws_ping_interval=None, ws_ping_timeout=None)
-        running_server = uvicorn.Server(config)
+        pid_path = Path(args.pid_file)
+        running_server = _PidFileServer(config, pid_path)
         logger.info("Starting MARS server on %s:%s", args.host, args.port)
         if args.disabled_modules:
             logger.info("Disabled modules: %s", ", ".join(args.disabled_modules))
 
-        pid_path = Path(args.pid_file)
-        pid_path.write_text(str(os.getpid()), encoding="ascii")
         app.state.uvicorn_server = running_server
         try:
             running_server.run()

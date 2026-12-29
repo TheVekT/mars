@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Net;
-using System.Net.Sockets;
 using System.Runtime.Versioning;
 using System.Security.AccessControl;
 using System.Security.Principal;
@@ -12,15 +11,18 @@ public class PythonManager : IDisposable
 {
     private const string TaskName = "MarsServerTask";
     private const string WindowsBootstrap = """
+        import json
         import os
         import runpy
         import sys
+        from pathlib import Path
 
         marker, pid_file, script = sys.argv[1:4]
         with open(pid_file, "w") as file:
             file.write(f"{os.getpid()}\n")
         if os.path.isfile(marker):
-            sys.argv = sys.argv[3:]
+            arguments = json.loads(Path(__file__).with_name("args.json").read_text(encoding="utf-8"))
+            sys.argv = [script, *arguments]
             sys.path.insert(0, os.path.dirname(script))
             runpy.run_path(script, run_name="__main__")
         """;
@@ -33,9 +35,9 @@ public class PythonManager : IDisposable
     private string _state = "Stopped";
     private string _lastError = string.Empty;
 
-    private sealed class ServerRun(string arguments, string host, int port)
+    private sealed class ServerRun(IReadOnlyList<string> arguments, string host, int port)
     {
-        public string Arguments { get; } = arguments;
+        public IReadOnlyList<string> Arguments => [.. arguments, "--pid-file", ServerPidFile];
         public string Host { get; } = host;
         public int Port { get; } = port;
         public string Directory { get; } = Path.Combine(AppContext.BaseDirectory, "temp", Guid.NewGuid().ToString("N"));
@@ -81,8 +83,8 @@ public class PythonManager : IDisposable
             try
             {
                 var arguments = _config.GetPythonArgs();
-                var host = DaemonConfigService.ReadPythonArg(arguments, "--host", "0.0.0.0").Trim('"');
-                var portValue = DaemonConfigService.ReadPythonArg(arguments, "--port", "8000").Trim('"');
+                var host = DaemonConfigService.ReadPythonArg(arguments, "--host", "0.0.0.0");
+                var portValue = DaemonConfigService.ReadPythonArg(arguments, "--port", "8000");
                 if (!int.TryParse(portValue, out var port) || port is < 1 or > 65535)
                     throw new InvalidOperationException("The server port must be between 1 and 65535.");
 
@@ -244,6 +246,7 @@ public class PythonManager : IDisposable
         var batchPath = Path.Combine(run.Directory, "run_server.bat");
         var vbsPath = Path.Combine(run.Directory, "run_hidden.vbs");
         var bootstrapPath = Path.Combine(run.Directory, "launch.py");
+        var argumentsPath = Path.Combine(run.Directory, "args.json");
         var systemRoot = Environment.GetEnvironmentVariable("SystemRoot") ?? "C:\\Windows";
         var systemDrive = Environment.GetEnvironmentVariable("SystemDrive") ?? "C:";
         var pythonDir = Path.GetDirectoryName(_runtime.PythonExePath)!;
@@ -258,7 +261,8 @@ public class PythonManager : IDisposable
             $"set \"PATH={pythonDir};{systemRoot}\\system32;{systemRoot};{systemRoot}\\System32\\Wbem;%PATH%\"\r\n" +
             $"cd /d \"{workingDir}\"\r\n" +
             $"\"{_runtime.PythonExePath}\" \"{bootstrapPath}\" \"{run.LaunchMarker}\" \"{run.LauncherPidFile}\" " +
-            $"\"{_runtime.ServerScriptPath}\" {run.Arguments} --pid-file \"{run.ServerPidFile}\"");
+            $"\"{_runtime.ServerScriptPath}\"");
+        File.WriteAllText(argumentsPath, JsonSerializer.Serialize(run.Arguments));
         File.WriteAllText(vbsPath,
             "Set WshShell = CreateObject(\"WScript.Shell\")\r\n" +
             $"WshShell.Run \"cmd.exe /c \" & Chr(34) & \"{batchPath}\" & Chr(34), 0, False\r\n");
@@ -273,7 +277,7 @@ public class PythonManager : IDisposable
         accessControl.AddAccessRule(new FileSystemAccessRule(interactive, FileSystemRights.ReadAndExecute, AccessControlType.Allow));
         directory.SetAccessControl(accessControl);
 
-        foreach (var path in new[] { batchPath, vbsPath, bootstrapPath, run.LaunchMarker, run.LauncherPidFile, run.ServerPidFile })
+        foreach (var path in new[] { batchPath, vbsPath, bootstrapPath, argumentsPath, run.LaunchMarker, run.LauncherPidFile, run.ServerPidFile })
         {
             var file = new FileInfo(path);
             var fileAccess = file.GetAccessControl();
@@ -371,10 +375,11 @@ public class PythonManager : IDisposable
             .FirstOrDefault(File.Exists);
         var info = new ProcessStartInfo(_runtime.PythonExePath)
         {
-            Arguments = $"\"{_runtime.ServerScriptPath}\" {run.Arguments} --pid-file \"{run.ServerPidFile}\"",
             UseShellExecute = false,
             WorkingDirectory = Path.GetDirectoryName(_runtime.ServerScriptPath)!
         };
+        info.ArgumentList.Add(_runtime.ServerScriptPath);
+        foreach (var argument in run.Arguments) info.ArgumentList.Add(argument);
         info.Environment["DISPLAY"] = display;
         if (xauth != null) info.Environment["XAUTHORITY"] = xauth;
         info.Environment["XDG_RUNTIME_DIR"] = $"/run/user/{uid}";
@@ -392,28 +397,17 @@ public class PythonManager : IDisposable
             if (process.HasExited)
                 throw new InvalidOperationException($"The server exited during startup (exit code {process.ExitCode}).");
 
-            if (HasServerPid(run.ServerPidFile, process.Id))
-            {
-                using var probe = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                probe.CancelAfter(TimeSpan.FromSeconds(1));
-                using var client = new Socket(SocketType.Stream, ProtocolType.Tcp);
-                try
-                {
-                    await client.ConnectAsync(run.Host, run.Port, probe.Token);
-                    return;
-                }
-                catch (SocketException) { }
-                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { }
-            }
+            if (HasReadyPid(run.ServerPidFile, process.Id)) return;
             await Task.Delay(250, cancellationToken);
         }
     }
 
-    private static bool HasServerPid(string pidFile, int expectedPid)
+    private static bool HasReadyPid(string pidFile, int expectedPid)
     {
         try
         {
-            return int.TryParse(File.ReadAllText(pidFile), out var pid) && pid == expectedPid;
+            var data = File.ReadAllText(pidFile);
+            return data.EndsWith('\n') && int.TryParse(data, out var pid) && pid == expectedPid;
         }
         catch (IOException)
         {
@@ -442,21 +436,16 @@ public class PythonManager : IDisposable
 
     internal async Task<string> DumpSchemaAsync(CancellationToken cancellationToken)
     {
-        try
+        var startInfo = new ProcessStartInfo(_runtime.PythonExePath)
         {
-            var startInfo = new ProcessStartInfo(_runtime.PythonExePath)
-            {
-                WorkingDirectory = Path.GetDirectoryName(_runtime.ServerScriptPath)!
-            };
-            startInfo.ArgumentList.Add(_runtime.ServerScriptPath);
-            startInfo.ArgumentList.Add("--dump-schema");
-            var (exitCode, output) = await ChildProcess.RunAsync(startInfo, TimeSpan.FromSeconds(30), cancellationToken);
-            return exitCode == 0 ? output : JsonSerializer.Serialize(new { error = $"Schema export failed (exit code {exitCode})." });
-        }
-        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
-        {
-            return JsonSerializer.Serialize(new { error = ex.Message });
-        }
+            WorkingDirectory = Path.GetDirectoryName(_runtime.ServerScriptPath)!
+        };
+        startInfo.ArgumentList.Add(_runtime.ServerScriptPath);
+        startInfo.ArgumentList.Add("--dump-schema");
+        var (exitCode, output) = await ChildProcess.RunAsync(startInfo, TimeSpan.FromSeconds(30), cancellationToken);
+        if (exitCode != 0)
+            throw new InvalidOperationException($"Schema export failed (exit code {exitCode}).");
+        return output;
     }
 
     private static async Task RunScheduledTaskCommandAsync(params string[] arguments)

@@ -11,10 +11,9 @@ public class PythonRuntimeService
 {
     private readonly string _basePath;
 
-    public PythonRuntimeService()
-    {
-        _basePath = AppDomain.CurrentDomain.BaseDirectory;
-    }
+    public PythonRuntimeService() : this(AppContext.BaseDirectory) { }
+
+    internal PythonRuntimeService(string basePath) => _basePath = basePath;
 
     /// <summary>Returns the path to the bundled Python executable.</summary>
     public string PythonExePath =>

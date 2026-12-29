@@ -6,6 +6,7 @@ colorama==0.4.6; sys_platform == "win32"
 fastapi==0.136.1
 h11==0.16.0
 idna==3.13
+packaging==26.2
 pydantic==2.13.3
 pydantic_core==2.46.3
 starlette==1.0.0

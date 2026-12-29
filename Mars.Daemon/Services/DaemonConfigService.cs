@@ -1,3 +1,6 @@
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
 namespace Mars.Daemon.Services;
 
 public class DaemonConfigService
@@ -7,9 +10,13 @@ public class DaemonConfigService
     private const string ServerSection = "[Server.Params]";
     private const string DaemonSection = "[Daemon.Config]";
 
-    public DaemonConfigService()
+    public DaemonConfigService() : this(AppContext.BaseDirectory, Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MarsApp", "server.conf")) { }
+
+    internal DaemonConfigService(string basePath, string configPath)
     {
-        _basePath = AppDomain.CurrentDomain.BaseDirectory;
+        _basePath = basePath;
+        ConfigPath = configPath;
     }
 
     public string ServerDirectory => Path.Combine(_basePath, "mars-server");
@@ -18,18 +25,7 @@ public class DaemonConfigService
 
     public string LogPath => Path.Combine(ServerDirectory, "server.log");
 
-    public string ConfigPath
-    {
-        get
-        {
-            var dir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "MarsApp");
-            if (!Directory.Exists(dir))
-                Directory.CreateDirectory(dir);
-            return Path.Combine(dir, "server.conf");
-        }
-    }
+    public string ConfigPath { get; }
 
     public void EnsureConfigExists()
     {
@@ -38,16 +34,16 @@ public class DaemonConfigService
 
         try
         {
-            var defaults = $@"{ServerSection}
-# Python server startup parameters
---host 0.0.0.0 --port 8000
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            var defaults = $"""
+                {ServerSection}
+                ["--host=0.0.0.0", "--port=8000"]
 
-{DaemonSection}
-# MARS Daemon service configuration
-autostart = false
-# Automatically disable modules that are incompatible with the current OS
-disable_incompatible_modules = true
-                ";
+                {DaemonSection}
+                autostart = false
+                # Automatically disable modules that are incompatible with the current OS
+                disable_incompatible_modules = true
+                """;
             File.WriteAllText(path, defaults);
         }
         catch (Exception ex)
@@ -56,124 +52,93 @@ disable_incompatible_modules = true
         }
     }
 
-    public string GetPythonArgs()
+    internal List<string> GetPythonArgs()
     {
         EnsureConfigExists();
+        bool inSection = false;
+        foreach (var line in File.ReadLines(ConfigPath))
+        {
+            var value = line.Trim();
+            if (value.Equals(ServerSection, StringComparison.OrdinalIgnoreCase))
+            {
+                inSection = true;
+                continue;
+            }
+            if (!inSection || value.Length == 0 || value.StartsWith('#')) continue;
+            if (IsSectionHeader(value)) break;
+            if (value.StartsWith('[')) return JsonSerializer.Deserialize<List<string>>(value) ?? [];
+
+            // Older configurations stored one command line, including unquoted passwords.
+            var args = Regex.Matches(value, "(?:[^\\s\"]|\"[^\"]*\")+")
+                .Select(match => match.Value.Replace("\"", "")).ToList();
+            var (start, count) = FindPythonArg(args, "--password");
+            if (start >= 0 && args[start].Equals("--password", StringComparison.OrdinalIgnoreCase))
+            {
+                args[start] = "--password=" + string.Join(" ", args.GetRange(start + 1, count - 1));
+                args.RemoveRange(start + 1, count - 1);
+            }
+            return args;
+        }
+        return [];
+    }
+
+    public string GetPythonArg(string key, string defaultValue) => ReadPythonArg(GetPythonArgs(), key, defaultValue);
+
+    internal static string ReadPythonArg(List<string> args, string key, string defaultValue) =>
+        ReadPythonArgValues(args, key) is { } values ? string.Join(" ", values) : defaultValue;
+
+    internal static IReadOnlyList<string>? ReadPythonArgValues(List<string> args, string key)
+    {
+        var (start, count) = FindPythonArg(args, key);
+        if (start < 0) return null;
+        return args[start].Length > key.Length ? [args[start][(key.Length + 1)..]] : args.GetRange(start + 1, count - 1);
+    }
+
+    private static (int Start, int Count) FindPythonArg(List<string> args, string key)
+    {
+        for (int i = 0; i < args.Count; i++)
+        {
+            if (args[i].StartsWith(key + "=", StringComparison.OrdinalIgnoreCase)) return (i, 1);
+            if (!args[i].Equals(key, StringComparison.OrdinalIgnoreCase)) continue;
+            int end = i + 1;
+            while (end < args.Count && !args[end].StartsWith("--", StringComparison.Ordinal)) end++;
+            return (i, end - i);
+        }
+        return (-1, 0);
+    }
+
+    public bool SetPythonArg(string key, string value) =>
+        !value.Contains('\0') && UpdatePythonArgs(key, [$"{key}={value}"]);
+
+    internal bool SetDisabledModules(IReadOnlyCollection<string> modules) =>
+        UpdatePythonArgs("--disabled-modules", modules.Count == 0 ? [] : ["--disabled-modules", .. modules]);
+
+    public bool RemovePythonArg(string key) => UpdatePythonArgs(key, []);
+
+    private bool UpdatePythonArgs(string key, IReadOnlyList<string> replacement)
+    {
         try
         {
-            var lines = File.ReadAllLines(ConfigPath);
-            bool inSection = false;
-            foreach (var line in lines)
+            var args = GetPythonArgs();
+            var (start, count) = FindPythonArg(args, key);
+            while (start >= 0)
             {
-                var trimmed = line.Trim();
-                if (trimmed.Equals(ServerSection, StringComparison.OrdinalIgnoreCase))
-                {
-                    inSection = true;
-                    continue;
-                }
-                if (trimmed.StartsWith("[") && inSection) break;
-                if (inSection && !string.IsNullOrWhiteSpace(trimmed) && !trimmed.StartsWith("#"))
-                {
-                    return trimmed;
-                }
+                args.RemoveRange(start, count);
+                (start, count) = FindPythonArg(args, key);
             }
-        }
-        catch { }
-        return string.Empty;
-    }
-
-    public string GetPythonArg(string key, string defaultValue)
-    {
-        return ReadPythonArg(GetPythonArgs(), key, defaultValue);
-    }
-
-    internal static string ReadPythonArg(string arguments, string key, string defaultValue)
-    {
-        var args = arguments.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-        for (int i = 0; i < args.Length; i++)
-        {
-            if (args[i].Equals(key, StringComparison.OrdinalIgnoreCase))
-            {
-                var values = new List<string>();
-                for (int j = i + 1; j < args.Length; j++)
-                {
-                    if (args[j].StartsWith("--")) break;
-                    values.Add(args[j]);
-                }
-                return values.Count > 0 ? string.Join(" ", values) : string.Empty;
-            }
-        }
-        return defaultValue;
-    }
-
-    public bool SetPythonArg(string key, string value)
-    {
-        EnsureConfigExists();
-        try
-        {
-            var rawArgs = GetPythonArgs();
-            var args = rawArgs.Split(' ', StringSplitOptions.RemoveEmptyEntries).ToList();
-
-            for (int i = 0; i < args.Count; i++)
-            {
-                if (args[i].Equals(key, StringComparison.OrdinalIgnoreCase))
-                {
-                    args.RemoveAt(i);
-                    while (i < args.Count && !args[i].StartsWith("--"))
-                        args.RemoveAt(i);
-                    break;
-                }
-            }
-
-            args.Add(key);
-            if (!string.IsNullOrWhiteSpace(value))
-            {
-                var valueParts = value.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-                args.AddRange(valueParts);
-            }
-
-            UpdateSection(ServerSection, string.Join(" ", args));
+            args.AddRange(replacement);
+            UpdateSection(ServerSection, JsonSerializer.Serialize(args));
             return true;
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"[Config] Failed to set python arg {key}: {ex.Message}");
+            Console.Error.WriteLine($"[Config] Failed to update Python argument {key}: {ex.GetType().Name}");
             return false;
         }
     }
 
-    public bool RemovePythonArg(string key)
-    {
-        EnsureConfigExists();
-        try
-        {
-            var rawArgs = GetPythonArgs();
-            var args = rawArgs.Split(' ', StringSplitOptions.RemoveEmptyEntries).ToList();
-
-            bool found = false;
-            for (int i = 0; i < args.Count; i++)
-            {
-                if (args[i].Equals(key, StringComparison.OrdinalIgnoreCase))
-                {
-                    args.RemoveAt(i);
-                    while (i < args.Count && !args[i].StartsWith("--"))
-                        args.RemoveAt(i);
-                    found = true;
-                    break;
-                }
-            }
-
-            if (found)
-                UpdateSection(ServerSection, string.Join(" ", args));
-            
-            return true;
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"[Config] Failed to remove python arg {key}: {ex.Message}");
-            return false;
-        }
-    }
+    private static bool IsSectionHeader(string line) =>
+        line.StartsWith('[') && line.EndsWith(']') && line.Length > 2 && char.IsLetter(line[1]);
 
     public string GetDaemonSetting(string key, string defaultValue)
     {
@@ -263,7 +228,7 @@ disable_incompatible_modules = true
         {
             if (lines[i].Trim().Equals(sectionName, StringComparison.OrdinalIgnoreCase))
                 sectionIndex = i;
-            else if (sectionIndex != -1 && lines[i].Trim().StartsWith("["))
+            else if (sectionIndex != -1 && IsSectionHeader(lines[i].Trim()))
             {
                 nextSectionIndex = i;
                 break;

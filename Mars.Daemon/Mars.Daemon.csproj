@@ -13,6 +13,7 @@
     </PropertyGroup>
 
     <ItemGroup>
+        <InternalsVisibleTo Include="Mars.Tests" />
         <PackageReference Include="Microsoft.Extensions.Hosting" Version="8.0.1" />
         <PackageReference Include="Microsoft.Extensions.Hosting.Systemd" Version="8.0.1"
                           Condition="'$(RuntimeIdentifier)' != 'win-x64'" />

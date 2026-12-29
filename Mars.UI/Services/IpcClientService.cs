@@ -62,81 +62,30 @@ public class IpcClientService : IIpcClientService
         catch (JsonException) { return null; }
     }
 
-    public async Task<string> DumpSchemaAsync()
-    {
-        var response = await SendCommandAsync("DUMP-SCHEMA");
-        return response != null && response.IsSuccess ? response.Data : string.Empty;
-    }
+    private async Task<string> ReadStringAsync(string command) =>
+        await SendCommandAsync(command) is { IsSuccess: true } response ? response.Data : string.Empty;
+
+    private async Task<bool> WriteAsync(string command, string payload) =>
+        (await SendCommandAsync(command, payload))?.IsSuccess == true;
+
+    public Task<string> DumpSchemaAsync() => ReadStringAsync("DUMP-SCHEMA");
 
     public async Task<List<ModuleInfo>> GetModulesAsync() =>
         await ReadDataAsync<List<ModuleInfo>>("GET-MODULES") ?? [];
 
-    public async Task<bool> SetModuleStateAsync(ModuleInfo module)
-    {
-        var payload = JsonSerializer.Serialize(module);
-        var response = await SendCommandAsync("SET-MODULE-STATE", payload);
-        return response != null && response.IsSuccess;
-    }
+    public Task<bool> SetModuleStateAsync(ModuleInfo module) => WriteAsync("SET-MODULE-STATE", JsonSerializer.Serialize(module));
+    public Task<bool> DeleteModuleAsync(string packageName) => WriteAsync("DELETE-MODULE", packageName);
+    public Task<bool> InstallModuleAsync(IEnumerable<string> packageNames) => WriteAsync("INSTALL-MODULE", JsonSerializer.Serialize(packageNames));
 
-    public async Task<bool> DeleteModuleAsync(string packageName)
-    {
-        var response = await SendCommandAsync("DELETE-MODULE", packageName);
-        return response != null && response.IsSuccess;
-    }
+    public Task<string> GetHostAsync() => ReadStringAsync("GET-HOST");
+    public Task<string> GetPortAsync() => ReadStringAsync("GET-PORT");
+    public Task<string> GetLogPathAsync() => ReadStringAsync("GET-LOG-PATH");
 
-    public async Task<bool> InstallModuleAsync(IEnumerable<string> packageNames)
-    {
-        var payload = JsonSerializer.Serialize(packageNames);
-        var response = await SendCommandAsync("INSTALL-MODULE", payload);
-        return response != null && response.IsSuccess;
-    }
+    public async Task<bool> GetAutostartAsync() =>
+        string.Equals(await ReadStringAsync("GET-AUTOSTART"), "true", StringComparison.OrdinalIgnoreCase);
 
-    public async Task<string> GetHostAsync()
-    {
-        var response = await SendCommandAsync("GET-HOST");
-        return response != null && response.IsSuccess ? response.Data : string.Empty;
-    }
-
-    public async Task<string> GetPortAsync()
-    {
-        var response = await SendCommandAsync("GET-PORT");
-        return response != null && response.IsSuccess ? response.Data : string.Empty;
-    }
-
-    public async Task<string> GetLogPathAsync()
-    {
-        var response = await SendCommandAsync("GET-LOG-PATH");
-        return response != null && response.IsSuccess ? response.Data : string.Empty;
-    }
-
-    public async Task<bool> GetAutostartAsync()
-    {
-        var response = await SendCommandAsync("GET-AUTOSTART");
-        return response != null && response.IsSuccess &&
-               string.Equals(response.Data, "true", StringComparison.OrdinalIgnoreCase);
-    }
-
-    public async Task<bool> SetAutostartAsync(bool enabled)
-    {
-        var response = await SendCommandAsync("SET-AUTOSTART", enabled ? "true" : "false");
-        return response != null && response.IsSuccess;
-    }
-
-    public async Task<bool> SetPasswordAsync(string password)
-    {
-        var response = await SendCommandAsync("SET-PASSWORD", password);
-        return response != null && response.IsSuccess;
-    }
-
-    public async Task<bool> SetHostAsync(string host)
-    {
-        var response = await SendCommandAsync("SET-HOST", host);
-        return response != null && response.IsSuccess;
-    }
-
-    public async Task<bool> SetPortAsync(string port)
-    {
-        var response = await SendCommandAsync("SET-PORT", port);
-        return response != null && response.IsSuccess;
-    }
+    public Task<bool> SetAutostartAsync(bool enabled) => WriteAsync("SET-AUTOSTART", enabled ? "true" : "false");
+    public Task<bool> SetPasswordAsync(string password) => WriteAsync("SET-PASSWORD", password);
+    public Task<bool> SetHostAsync(string host) => WriteAsync("SET-HOST", host);
+    public Task<bool> SetPortAsync(string port) => WriteAsync("SET-PORT", port);
 }

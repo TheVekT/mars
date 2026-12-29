@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
@@ -230,8 +231,9 @@ public class RemoteControlService : IRemoteControlService
             lifetime.Cancel();
             await Task.WhenAll(receive, send);
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
         catch (Exception ex) when (ex is WebSocketException or ObjectDisposedException) { }
+        catch (Exception ex) { Console.Error.WriteLine($"[Clipboard] Synchronization stopped: {ex.GetType().Name}"); }
         finally
         {
             if (ReferenceEquals(_clipboardWs, socket)) _clipboardWs = null;
@@ -239,40 +241,63 @@ public class RemoteControlService : IRemoteControlService
         }
     }
 
-    private async Task ClipboardReceiveLoop(ClientWebSocket ws, CancellationToken ct)
+    private Task ClipboardReceiveLoop(ClientWebSocket ws, CancellationToken ct) =>
+        ReceiveClipboardUpdatesAsync(ws, async newText =>
+        {
+            await Dispatcher.UIThread.InvokeAsync(async () =>
+            {
+                if (ct.IsCancellationRequested || !ReferenceEquals(_clipboardWs, ws)) return;
+                _lastClipboardText = newText;
+                var clipboard = Avalonia.Application.Current?.ApplicationLifetime is
+                    Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime desktop
+                    ? desktop.MainWindow?.Clipboard : null;
+                if (clipboard != null)
+                    await clipboard.SetTextAsync(newText);
+            });
+        }, ct);
+
+    internal static async Task ReceiveClipboardUpdatesAsync(WebSocket socket, Func<string, Task> apply, CancellationToken ct)
     {
-        var buffer = new byte[65536];
+        const int maxMessageBytes = 1024 * 1024;
+        var buffer = new byte[64 * 1024];
+        using var message = new MemoryStream();
+        bool oversized = false;
+
+        while (socket.State == WebSocketState.Open && !ct.IsCancellationRequested)
+        {
+            var result = await socket.ReceiveAsync(buffer.AsMemory(), ct);
+            if (result.MessageType == WebSocketMessageType.Close) return;
+
+            if (result.MessageType == WebSocketMessageType.Text && !oversized)
+            {
+                if (message.Length + result.Count > maxMessageBytes)
+                    oversized = true;
+                else
+                    message.Write(buffer, 0, result.Count);
+            }
+
+            if (!result.EndOfMessage) continue;
+            var update = !oversized && result.MessageType == WebSocketMessageType.Text
+                ? ParseClipboardUpdate(message.GetBuffer().AsMemory(0, (int)message.Length)) : null;
+            message.SetLength(0);
+            oversized = false;
+            if (update != null) await apply(update);
+        }
+    }
+
+    private static string? ParseClipboardUpdate(ReadOnlyMemory<byte> message)
+    {
         try
         {
-            while (ws.State == WebSocketState.Open && !ct.IsCancellationRequested)
-            {
-                var result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), ct);
-                if (result.MessageType == WebSocketMessageType.Close) break;
-                if (result.MessageType == WebSocketMessageType.Text)
-                {
-                    string json = Encoding.UTF8.GetString(buffer, 0, result.Count);
-                    using var doc = JsonDocument.Parse(json);
-                    if (doc.RootElement.TryGetProperty("action", out var action) && 
-                        action.GetString() == "update" &&
-                        doc.RootElement.TryGetProperty("text", out var text))
-                    {
-                        string newText = text.GetString() ?? "";
-                        await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(async () =>
-                        {
-                            if (ct.IsCancellationRequested || !ReferenceEquals(_clipboardWs, ws)) return;
-                            _lastClipboardText = newText;
-                            var clipboard = Avalonia.Application.Current?.ApplicationLifetime is 
-                                Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime desktop
-                                ? desktop.MainWindow?.Clipboard : null;
-                            if (clipboard != null)
-                                await clipboard.SetTextAsync(newText);
-                        });
-                    }
-                }
-            }
+            using var doc = JsonDocument.Parse(message);
+            var root = doc.RootElement;
+            if (root.ValueKind == JsonValueKind.Object &&
+                root.TryGetProperty("action", out var action) && action.ValueKind == JsonValueKind.String && action.ValueEquals("update") &&
+                root.TryGetProperty("text", out var text))
+                return text.ValueKind switch { JsonValueKind.String => text.GetString(), JsonValueKind.Null => "", _ => null };
         }
-        catch (OperationCanceledException) { }
-        catch { }
+        catch (JsonException) { }
+        return null;
     }
 
     private async Task ClipboardSendLoop(ClientWebSocket ws, CancellationToken ct)

@@ -12,19 +12,35 @@ public class IpcServerWorker : BackgroundService
 {
     private readonly PythonManager _pythonManager;
     private readonly ModulesService _modulesService;
-    private const string PipeName = DaemonPipeClient.PipeName;
+    private readonly string _pipeName;
+    private int _commandInProgress;
+    private const int MaxConnections = 8;
+    private static readonly TimeSpan PipeIoTimeout = TimeSpan.FromSeconds(10);
 
     public IpcServerWorker(PythonManager pythonManager, ModulesService modulesService)
+        : this(pythonManager, modulesService, DaemonPipeClient.PipeName) { }
+
+    internal IpcServerWorker(PythonManager pythonManager, ModulesService modulesService, string pipeName)
     {
         _pythonManager = pythonManager;
         _modulesService = modulesService;
+        _pipeName = pipeName;
     }
 
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    protected override Task ExecuteAsync(CancellationToken stoppingToken)
     {
         if (_pythonManager.GetAutostart())
             _pythonManager.StartServer();
 
+        return Parallel.ForEachAsync(Enumerable.Range(0, MaxConnections), new ParallelOptions
+        {
+            MaxDegreeOfParallelism = MaxConnections,
+            CancellationToken = stoppingToken
+        }, (_, token) => ServeConnectionsAsync(token));
+    }
+
+    private async ValueTask ServeConnectionsAsync(CancellationToken stoppingToken)
+    {
         while (!stoppingToken.IsCancellationRequested)
         {
             await using var pipeServer = CreateNamedPipeServer();
@@ -32,12 +48,17 @@ public class IpcServerWorker : BackgroundService
             try
             {
                 await pipeServer.WaitForConnectionAsync(stoppingToken);
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
                 using var reader = new StreamReader(pipeServer, leaveOpen: true);
-                var command = await reader.ReadLineAsync(stoppingToken);
+                deadline.CancelAfter(PipeIoTimeout);
+                var command = await reader.ReadLineAsync(deadline.Token);
+                deadline.CancelAfter(Timeout.InfiniteTimeSpan);
                 var response = await ProcessCommandAsync(command, stoppingToken);
-                await pipeServer.WriteAsync(Encoding.UTF8.GetBytes(response + Environment.NewLine), stoppingToken);
+                deadline.CancelAfter(PipeIoTimeout);
+                await pipeServer.WriteAsync(Encoding.UTF8.GetBytes(response + Environment.NewLine), deadline.Token);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
+            catch (OperationCanceledException) { }
             catch (IOException) { }
             catch (Exception ex) { Console.Error.WriteLine($"[IPC] {ex.Message}"); }
         }
@@ -62,17 +83,20 @@ public class IpcServerWorker : BackgroundService
             var pipeSecurity = new PipeSecurity();
             var sid = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
             pipeSecurity.AddAccessRule(new PipeAccessRule(sid, PipeAccessRights.ReadWrite, AccessControlType.Allow));
+            using var identity = WindowsIdentity.GetCurrent();
+            if (identity.User is { } owner)
+                pipeSecurity.AddAccessRule(new PipeAccessRule(owner, PipeAccessRights.FullControl, AccessControlType.Allow));
 
             return NamedPipeServerStreamAcl.Create(
-                PipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 0, 0, pipeSecurity);
+                _pipeName, PipeDirection.InOut, MaxConnections, PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 0, 0, pipeSecurity);
         }
         else
         {
-            var pipe = new NamedPipeServerStream(PipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
-            
+            var pipe = new NamedPipeServerStream(_pipeName, PipeDirection.InOut, MaxConnections, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+
             try
             {
-                var unixSocketPath = Path.Combine(Path.GetTempPath(), $"CoreFxPipe_{PipeName}");
+                var unixSocketPath = Path.Combine(Path.GetTempPath(), $"CoreFxPipe_{_pipeName}");
                 if (File.Exists(unixSocketPath))
                 {
                     File.SetUnixFileMode(unixSocketPath,
@@ -108,10 +132,16 @@ public class IpcServerWorker : BackgroundService
         if (request == null || string.IsNullOrWhiteSpace(request.Command))
             return JsonSerializer.Serialize(new IpcResponse { IsSuccess = false, Message = "Invalid request or missing command" });
 
+        var command = request.Command.ToUpperInvariant();
+        // Keep status and stop responsive without overlapping commands that touch module or configuration state.
+        bool serialized = command is not ("STATUS" or "STOP");
+        if (serialized && Interlocked.Exchange(ref _commandInProgress, 1) != 0)
+            return JsonSerializer.Serialize(new IpcResponse { IsSuccess = false, Message = "The daemon is busy. Retry the command shortly." });
+
         IpcResponse response;
         try
         {
-            switch (request.Command.ToUpperInvariant())
+            switch (command)
             {
                 case "START":
                     response = new IpcResponse { IsSuccess = true, Data = ExecuteStart() };
@@ -245,6 +275,10 @@ public class IpcServerWorker : BackgroundService
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
             response = new IpcResponse { IsSuccess = false, Message = $"Command execution failed: {ex.Message}" };
+        }
+        finally
+        {
+            if (serialized) Volatile.Write(ref _commandInProgress, 0);
         }
 
         return JsonSerializer.Serialize(response);
