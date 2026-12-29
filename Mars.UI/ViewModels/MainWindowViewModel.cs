@@ -13,7 +13,8 @@ public partial class MainWindowViewModel : ViewModelBase, IDisposable
     public SettingsViewModel SettingsViewModel { get; }
     public ConnectionViewModel ConnectionViewModel { get; }
     public ServerViewModel ServerViewModel { get; }
-    
+    public UpdateViewModel Updates { get; }
+
     [ObservableProperty]
     private bool _isMenuExpanded = false;
 
@@ -21,12 +22,13 @@ public partial class MainWindowViewModel : ViewModelBase, IDisposable
     public bool IsServerPageChecked => AppStore.CurrentView == ServerViewModel;
     public bool IsSettingsPageChecked => AppStore.CurrentView == SettingsViewModel;
 
-    public MainWindowViewModel(SettingsViewModel settingsViewModel, ConnectionViewModel connectionViewModel, ServerViewModel serverViewModel, AppStore appStore)
+    public MainWindowViewModel(SettingsViewModel settingsViewModel, ConnectionViewModel connectionViewModel, ServerViewModel serverViewModel, AppStore appStore, UpdateViewModel updates)
     {
         SettingsViewModel = settingsViewModel;
         ConnectionViewModel = connectionViewModel;
         ServerViewModel = serverViewModel;
         AppStore = appStore;
+        Updates = updates;
         
         AppStore.CurrentView = ConnectionViewModel;
 

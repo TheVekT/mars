@@ -23,17 +23,9 @@ public class ModulesService
     public List<ModuleInfo> GetModules()
     {
         var modules = new List<ModuleInfo>();
-        var modulesDir = _config.ModulesDirectory;
-
-        if (!Directory.Exists(modulesDir))
-            return modules;
-
         var disabledModules = GetDisabledModules();
-
-        var directories = Directory.GetDirectories(modulesDir);
-        foreach (var dir in directories)
+        foreach (var dir in GetModuleDirectories())
         {
-            if (Path.GetFileName(dir).StartsWith(StagingPrefix, StringComparison.OrdinalIgnoreCase)) continue;
             var manifestPath = Path.Combine(dir, "manifest.json");
             if (!File.Exists(manifestPath)) continue;
 
@@ -58,6 +50,26 @@ public class ModulesService
         return modules;
     }
 
+    private IEnumerable<string> GetModuleDirectories()
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var root in new[] { _config.Paths.BuiltInModules, _config.ModulesDirectory })
+        {
+            if (!Directory.Exists(root)) continue;
+            foreach (var directory in Directory.EnumerateDirectories(root).OrderBy(path => path, StringComparer.OrdinalIgnoreCase).ThenBy(path => path, StringComparer.Ordinal))
+            {
+                var name = Path.GetFileName(directory);
+                if (!name.StartsWith("__") && File.Exists(Path.Combine(directory, "__init__.py")) && seen.Add(name))
+                    yield return directory;
+            }
+        }
+    }
+
+    private bool IsBuiltIn(string packageName) => Directory.Exists(_config.Paths.BuiltInModules) &&
+        Directory.EnumerateDirectories(_config.Paths.BuiltInModules).Any(directory =>
+            packageName.Equals(Path.GetFileName(directory), StringComparison.OrdinalIgnoreCase) &&
+            File.Exists(Path.Combine(directory, "__init__.py")));
+
     public bool DeleteModule(string packageName)
     {
         if (!IsPackageName(packageName))
@@ -66,6 +78,7 @@ public class ModulesService
             return false;
         }
 
+        if (IsBuiltIn(packageName)) return false;
         var modulePath = Path.Combine(_config.ModulesDirectory, packageName);
 
         if (!Directory.Exists(modulePath))
@@ -93,7 +106,7 @@ public class ModulesService
             return true;
 
         const string repoZipUrl = "https://github.com/TheVekT/mars-hub/archive/refs/heads/main.zip";
-        var workspace = Directory.CreateTempSubdirectory("mars-marketplace-").FullName;
+        var workspace = Path.Combine(_config.Paths.Runtime, $"marketplace-{Guid.NewGuid():N}");
         var tempZipPath = Path.Combine(workspace, "modules.zip");
         var tempExtractPath = Path.Combine(workspace, "extracted");
 
@@ -101,6 +114,7 @@ public class ModulesService
 
         try
         {
+            Directory.CreateDirectory(workspace);
             using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
             {
                 deadline.CancelAfter(_marketplace.Timeout);
@@ -125,6 +139,13 @@ public class ModulesService
                 if (!IsPackageName(packageName))
                 {
                     Console.WriteLine($"[ModulesService] Invalid package name: {packageName}");
+                    allSuccess = false;
+                    continue;
+                }
+
+                if (IsBuiltIn(packageName))
+                {
+                    Console.Error.WriteLine($"[ModulesService] Module '{packageName}' is bundled and cannot be replaced.");
                     allSuccess = false;
                     continue;
                 }
@@ -165,7 +186,7 @@ public class ModulesService
 
     private static bool IsPackageName(string? name) =>
         !string.IsNullOrWhiteSpace(name) && name != "." && !name.EndsWith('.') && !name.EndsWith(' ') &&
-        !name.StartsWith(StagingPrefix, StringComparison.OrdinalIgnoreCase) &&
+        !name.StartsWith("__", StringComparison.Ordinal) &&
         !name.Contains("..") && !name.Contains('\\') && name.IndexOfAny(Path.GetInvalidFileNameChars()) < 0;
 
     internal static void ReplaceModule(string source, string target, CancellationToken cancellationToken)

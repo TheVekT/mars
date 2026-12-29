@@ -5,25 +5,22 @@ namespace Mars.Daemon.Services;
 
 public class DaemonConfigService
 {
-    private readonly string _basePath;
-
     private const string ServerSection = "[Server.Params]";
     private const string DaemonSection = "[Daemon.Config]";
 
-    public DaemonConfigService() : this(AppContext.BaseDirectory, Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MarsApp", "server.conf")) { }
-
-    internal DaemonConfigService(string basePath, string configPath)
+    public DaemonConfigService(MarsPaths paths)
     {
-        _basePath = basePath;
-        ConfigPath = configPath;
+        Paths = paths;
+        ConfigPath = paths.Config;
     }
 
-    public string ServerDirectory => Path.Combine(_basePath, "mars-server");
+    internal DaemonConfigService(string basePath, string configPath)
+        : this(MarsPaths.CreateLocal(basePath, Path.GetDirectoryName(configPath)!)) => ConfigPath = configPath;
 
-    public string ModulesDirectory => Path.Combine(ServerDirectory, "modules");
-
-    public string LogPath => Path.Combine(ServerDirectory, "server.log");
+    internal MarsPaths Paths { get; }
+    public string ServerDirectory => Paths.ServerDirectory;
+    public string ModulesDirectory => Paths.Modules;
+    public string LogPath => Paths.Log;
 
     public string ConfigPath { get; }
 

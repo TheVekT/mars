@@ -18,7 +18,7 @@ public class AudioPcmPlayer : IDisposable
         {
             _ffplay = Process.Start(new ProcessStartInfo
             {
-                FileName = "ffplay",
+                FileName = InstalledTools.MediaExecutable("ffplay"),
                 Arguments = "-f s16le -ar 22050 -ac 1 -nodisp -autoexit -loglevel quiet -probesize 1024 -analyzeduration 0 -fflags nobuffer+fastseek -flags low_delay -i pipe:0",
                 RedirectStandardInput = true,
                 UseShellExecute = false,

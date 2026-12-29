@@ -1,6 +1,10 @@
 using Mars.Daemon.Services;
 using System.Text;
 
+#if !MARS_LINUX
+if (OperatingSystem.IsWindows()) WindowsUpdate.RegisterHooks();
+#endif
+
 Directory.SetCurrentDirectory(AppContext.BaseDirectory);
 if (Environment.UserInteractive)
 {
@@ -19,17 +23,35 @@ if (!Environment.IsPrivilegedProcess)
     Environment.Exit(1);
 }
 
+#if !MARS_LINUX
+if (OperatingSystem.IsWindows() && WindowsUpdate.HandleRestart(args)) return;
+#endif
+if (OperatingSystem.IsLinux() && args is ["--install-deb", var version, var package])
+{
+    Environment.ExitCode = await UpdateService.InstallDebAsync(version, package);
+    return;
+}
+
+var paths = MarsPaths.CreateMachine(AppContext.BaseDirectory);
+if (OperatingSystem.IsWindows()) UpdateService.ReconcileWindowsStartup(paths.Root);
 var builder = Host.CreateApplicationBuilder(args);
 
+builder.Services.AddSingleton(paths);
+builder.Services.AddSingleton<UpdateService>();
 builder.Services.AddSingleton<DaemonConfigService>();
 builder.Services.AddSingleton<PythonRuntimeService>();
 builder.Services.AddSingleton<PythonManager>();
 builder.Services.AddSingleton<ModulesService>();
 builder.Services.AddSingleton<NetworkService>();
-builder.Services.AddHostedService<IpcServerWorker>();
+builder.Services.AddHostedService(provider => new IpcServerWorker(provider.GetRequiredService<PythonManager>(),
+    provider.GetRequiredService<ModulesService>(), Mars.Shared.Ipc.DaemonPipeClient.PipeName, provider.GetRequiredService<UpdateService>()));
 
 #if !MARS_LINUX
-builder.Services.AddWindowsService(options => { options.ServiceName = "Mars Daemon Service"; });
+if (OperatingSystem.IsWindows())
+{
+    const string serviceName = WindowsUpdate.ServiceName;
+    builder.Services.AddWindowsService(options => options.ServiceName = serviceName);
+}
 #endif
 #if !MARS_WINDOWS
 builder.Services.AddSystemd();

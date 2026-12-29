@@ -34,6 +34,21 @@ internal static class Program
                 case "--schema":
                     Console.WriteLine((await SendAsync("DUMP-SCHEMA")).Data);
                     break;
+                case "--check-update":
+                    var update = JsonSerializer.Deserialize<UpdateCheckResult>((await SendAsync(UpdateCommands.Check)).Data)
+                        ?? throw new JsonException("The daemon returned no update check result.");
+                    Console.WriteLine(update.AvailableVersion is { } version ? $"Update available: v{version}" : "No update available.");
+                    break;
+                case "--apply-update":
+                    await PrintMessageAsync(UpdateCommands.Apply, RequireArgument(args, "available version (without v)"));
+                    break;
+                case "--update-status":
+                    var status = JsonSerializer.Deserialize<UpdateStatus>((await SendAsync(UpdateCommands.Status)).Data)
+                        ?? throw new JsonException("The daemon returned no update status.");
+                    Console.WriteLine($"{status.State}{(status.Version is { } target ? $" v{target}" : "")}{(status.Progress is { } percent ? $" ({percent}%)" : "")}");
+                    if (!string.IsNullOrWhiteSpace(status.Message)) Console.WriteLine(status.Message);
+                    if (status.State == "Failed") return 1;
+                    break;
                 case "--modules":
                     await PrintModulesAsync();
                     break;
@@ -158,6 +173,9 @@ internal static class Program
         --stop                                    Stop the Python server
         --status                                  Show the current server state
         --schema                                  Print the server module JSON schema
+        --check-update                            Check for a new release
+        --apply-update <version>                  Install the specified release (Administrator/root)
+        --update-status                           Show update progress
         --modules                                 List installed modules
         --enable-module <package>                 Enable a module
         --disable-module <package>                Disable a module

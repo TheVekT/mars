@@ -17,12 +17,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: windows-2022
+          - os: windows-latest
             rid: win-x64
-            extension: zip
-          - os: ubuntu-24.04
+          - os: ubuntu-22.04
             rid: linux-x64
-            extension: tar.gz
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     env:
@@ -46,21 +44,3 @@ jobs:
       - name: Run Python tests
         working-directory: mars-server
         run: python -m unittest discover -s tests -v
-      - name: Publish and smoke-test native package
-        shell: pwsh
-        env:
-          MARS_RID: ${{ matrix.rid }}
-        run: |
-          [xml]$props = Get-Content -Raw -LiteralPath Directory.Build.props
-          $version = $props.Project.PropertyGroup.VersionPrefix
-          if ($env:GITHUB_REF_TYPE -eq 'tag') {
-            if (!$env:GITHUB_REF_NAME.StartsWith('v')) { throw 'Expected a version tag such as v1.0.0.' }
-            $version = $env:GITHUB_REF_NAME.Substring(1)
-          }
-          python scripts/publish.py $env:MARS_RID --version $version --download-runtime
-      - uses: actions/upload-artifact@v7
-        with:
-          name: MARS-${{ matrix.rid }}
-          path: artifacts/publish/MARS-*-${{ matrix.rid }}.${{ matrix.extension }}
-          if-no-files-found: error
-          compression-level: 0

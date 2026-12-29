@@ -39,6 +39,7 @@
 
                 </StackPanel>
                 <CheckBox Content="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[SettingsPage.UseCredentials]}" IsChecked="{Binding AppStore.UseOsCredentials}" />
+                <CheckBox Content="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[SettingsPage.CheckForAppUpdates]}" IsChecked="{Binding AppStore.CheckForAppUpdates, Mode=TwoWay}" />
 
             </StackPanel>
             <StackPanel

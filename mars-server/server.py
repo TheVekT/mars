@@ -6,14 +6,18 @@ import importlib
 import importlib.metadata
 import json
 import logging
+import shutil
 import os
 import platform
 import subprocess
 import sys
+import tempfile
 import threading
 from contextlib import asynccontextmanager, contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
+from types import ModuleType
 
+sys.dont_write_bytecode = True
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 if CURRENT_DIR not in sys.path:
     sys.path.insert(0, CURRENT_DIR)
@@ -38,7 +42,6 @@ from mars.core.http.security import verify_auth_token
 from mars.core.http.registry import registry
 from mars.core.websocket.registry import ws_registry
 
-LOG_FILE = "server.log"
 logger = logging.getLogger("MARS")
 
 
@@ -76,14 +79,14 @@ def _console_stream(stream):
 
 
 @contextmanager
-def setup_logging(*, schema_only=False):
+def setup_logging(*, schema_only=False, log_file=None):
     """Scope the server's logging and reserve stdout for JSON in schema mode."""
     stdout = _console_stream(sys.stdout)
     stderr = _console_stream(sys.stderr)
     formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
     handlers = [logging.StreamHandler(stderr if schema_only else stdout)]
     if not schema_only:
-        handlers.append(logging.FileHandler(LOG_FILE, mode="w", encoding="utf-8"))
+        handlers.append(logging.FileHandler(log_file, encoding="utf-8"))
 
     root = logging.getLogger()
     previous_level = root.level
@@ -120,26 +123,6 @@ def is_admin() -> bool:
     except Exception:
         return False
 
-def elevate_privileges():
-    """Restart the process with elevated privileges when required."""
-    if is_admin():
-        return
-
-    logger.warning("Insufficient privileges. Requesting elevation...")
-    
-    if platform.system() == "Windows":
-        params = subprocess.list2cmdline([os.path.abspath(sys.argv[0]), *sys.argv[1:]])
-        shell_execute = ctypes.windll.shell32.ShellExecuteW
-        shell_execute.restype = ctypes.c_ssize_t
-        result = shell_execute(None, "runas", sys.executable, params, None, 1)
-        if result <= 32:
-            raise OSError(f"Unable to restart MARS with administrator privileges (ShellExecuteW error {result}).")
-        sys.exit(0)
-    else:
-        logger.info("Please enter the sudo password in the terminal.")
-        args = ['sudo', sys.executable] + sys.argv
-        os.execlpe('sudo', *args, os.environ)
-
 def _requirement_is_installed(requirement: Requirement, checked: set) -> bool:
     if requirement.url is not None:
         # A matching name and version do not establish the requested source.
@@ -174,7 +157,7 @@ def _requirement_is_installed(requirement: Requirement, checked: set) -> bool:
     return True
 
 
-def install_module_dependencies(module_dir: Path):
+def install_module_dependencies(module_dir: Path, site_packages: Path, runtime_dir: Path):
     """Install dependencies declared anywhere inside a module package."""
     requirements = set()
     for root, _, files in os.walk(module_dir):
@@ -208,27 +191,70 @@ def install_module_dependencies(module_dir: Path):
             continue
         logger.info(f"Installing unsatisfied requirement '{req}'...")
         try:
-            subprocess.check_call([sys.executable, "-m", "pip", "install", req, "--quiet"], stdout=subprocess.DEVNULL)
+            with tempfile.TemporaryDirectory(dir=runtime_dir) as scratch:
+                report = Path(scratch) / "pip-report.json"
+                env = {**os.environ, "PIP_CONFIG_FILE": os.devnull, "TMPDIR": scratch, "TEMP": scratch, "TMP": scratch}
+                subprocess.check_call(
+                    [sys.executable, "-I", "-B", "-m", "pip", "--isolated", "install", "--target", str(site_packages),
+                     "--upgrade", "--no-cache-dir", "--disable-pip-version-check", "--no-input", "--quiet",
+                     "--report", str(report), "--", req],
+                    cwd=scratch, env=env, stdout=subprocess.DEVNULL,
+                )
+                installed = {canonicalize_name(item["metadata"]["name"]): item["metadata"]["version"]
+                             for item in json.loads(report.read_text(encoding="utf-8"))["install"]}
+                # pip replaces import directories by name, but leaves differently named older metadata.
+                for entry in site_packages.glob("*.dist-info"):
+                    name, separator, version = entry.stem.rpartition("-")
+                    name = canonicalize_name(name)
+                    if separator and name in installed and version != installed[name]:
+                        shutil.rmtree(entry)
+                importlib.invalidate_caches()
             logger.info(f"Library '{req}' installed successfully.")
         except Exception as e:
             logger.error(f"Failed to install '{req}': {e}")
 
-def load_modules(disabled_modules: list):
-    """Discover and import all enabled modules alongside the server script."""
-    modules_dir = Path(CURRENT_DIR) / "modules"
-    if not modules_dir.exists():
+def load_modules(disabled_modules: list, *, data_dir=None, managed=False, install_dependencies=False):
+    """Load built-ins first, then installed modules without shadowing built-ins."""
+    app_dir = Path(CURRENT_DIR)
+    roots = [app_dir / "builtin-modules"]
+    if data_dir is not None:
+        roots.append(data_dir / "modules")
+        packages = str(data_dir / "site-packages")
+        # Never let module dependencies override the app's bundled runtime packages.
+        if packages not in sys.path:
+            sys.path.append(packages)
+    if not managed:
+        roots.append(app_dir / "modules")
+    roots = [root for root in roots if root.is_dir()]
+    if not roots:
         return
-    for module_path in sorted(modules_dir.iterdir()):
-        item = module_path.name
-        if not module_path.is_dir() or item.startswith("__"):
-            continue
-        if item in disabled_modules:
-            logger.info("Skipping disabled module: %s", item)
-            continue
-        if not (module_path / "__init__.py").is_file():
-            logger.warning("Skipping %s: missing __init__.py", item)
-            continue
 
+    namespace = ModuleType("modules")
+    namespace.__path__ = list(map(str, roots))
+    sys.modules["modules"] = namespace
+    disabled = {name.casefold() for name in disabled_modules}
+    seen = set()
+    enabled = []
+    for root in roots:
+        for module_path in sorted(root.iterdir(), key=lambda path: (path.name.casefold(), path.name)):
+            item = module_path.name
+            key = item.casefold()
+            if not module_path.is_dir() or item.startswith("__") or not (module_path / "__init__.py").is_file():
+                continue
+            if key in seen:
+                continue
+            seen.add(key)
+            if key in disabled:
+                logger.info("Skipping disabled module: %s", item)
+                continue
+            enabled.append(module_path)
+
+    if install_dependencies:
+        for module_path in enabled:
+            install_module_dependencies(module_path, data_dir / "site-packages", data_dir / "runtime")
+
+    for module_path in enabled:
+        item = module_path.name
         try:
             manifest = json.loads((module_path / "manifest.json").read_text(encoding="utf-8"))
             if not isinstance(manifest, dict):
@@ -241,7 +267,6 @@ def load_modules(disabled_modules: list):
 
         module_name = f"modules.{item}"
         try:
-            install_module_dependencies(module_path)
             importlib.import_module(module_name)
             logger.info("Module loaded successfully: %s", module_name)
         except Exception:
@@ -322,14 +347,22 @@ def main():
     parser.add_argument("--dump-schema", action="store_true", help="Print JSON schema of all modules to stdout and exit")
     parser.add_argument("--disabled-modules", nargs="*", default=[], help="List of modules to disable")
     parser.add_argument("--password", type=str, default="", help="Password (API Key) for client connection")
-    parser.add_argument("--pid-file", type=str, default="server.pid", help="Path to save the PID file")
+    parser.add_argument("--data-dir", type=Path, default=Path.cwd() / ".mars-data", help="Persistent data directory")
+    parser.add_argument("--pid-file", type=Path, help="Path to save the PID file")
+    parser.add_argument("--managed", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
+    if args.managed and not is_admin():
+        parser.error("The daemon's managed Python runtime requires elevated privileges.")
+    data_dir = args.data_dir.resolve()
+    log_file = data_dir / "logs" / "server.log"
+    if not args.managed and not args.dump_schema:
+        for name in ("modules", "site-packages", "logs", "runtime"):
+            (data_dir / name).mkdir(parents=True, exist_ok=True)
+
     stdout = sys.stdout
-    with setup_logging(schema_only=args.dump_schema):
-        if not args.dump_schema:
-            elevate_privileges()
-        load_modules(args.disabled_modules)
+    with setup_logging(schema_only=args.dump_schema, log_file=log_file):
+        load_modules(args.disabled_modules, data_dir=data_dir, managed=args.managed, install_dependencies=not args.dump_schema)
 
         if args.dump_schema:
             print(json.dumps(registry.generate_schema()), file=stdout, flush=True)
@@ -338,7 +371,7 @@ def main():
         global app
         app = create_app(auth_token=args.password)
         config = uvicorn.Config(app, host=args.host, port=args.port, log_config=None, ws_ping_interval=None, ws_ping_timeout=None)
-        pid_path = Path(args.pid_file)
+        pid_path = args.pid_file or data_dir / "runtime" / "server.pid"
         running_server = _PidFileServer(config, pid_path)
         logger.info("Starting MARS server on %s:%s", args.host, args.port)
         if args.disabled_modules:

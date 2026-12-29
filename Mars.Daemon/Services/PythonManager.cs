@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using System.Net;
 using System.Runtime.Versioning;
-using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text.Json;
 
@@ -17,7 +16,14 @@ public class PythonManager : IDisposable
         import sys
         from pathlib import Path
 
-        marker, pid_file, script = sys.argv[1:4]
+        marker, pid_file, script, system_dir = sys.argv[1:5]
+        launch_dir = os.path.dirname(marker)
+        app_dir = os.path.dirname(os.path.dirname(script))
+        system_root = os.path.dirname(system_dir)
+        os.environ["PATH"] = os.pathsep.join([app_dir, os.path.dirname(sys.executable),
+                                               system_dir, system_root])
+        os.environ["TEMP"] = os.environ["TMP"] = launch_dir
+        os.chdir(launch_dir)
         with open(pid_file, "w") as file:
             file.write(f"{os.getpid()}\n")
         if os.path.isfile(marker):
@@ -35,12 +41,12 @@ public class PythonManager : IDisposable
     private string _state = "Stopped";
     private string _lastError = string.Empty;
 
-    private sealed class ServerRun(IReadOnlyList<string> arguments, string host, int port)
+    private sealed class ServerRun(IReadOnlyList<string> arguments, string host, int port, string runtimeDirectory)
     {
         public IReadOnlyList<string> Arguments => [.. arguments, "--pid-file", ServerPidFile];
         public string Host { get; } = host;
         public int Port { get; } = port;
-        public string Directory { get; } = Path.Combine(AppContext.BaseDirectory, "temp", Guid.NewGuid().ToString("N"));
+        public string Directory { get; } = Path.Combine(runtimeDirectory, Guid.NewGuid().ToString("N"));
         public string ServerPidFile => Path.Combine(Directory, "server.pid");
         public string LauncherPidFile => Path.Combine(Directory, "launcher.pid");
         public string LaunchMarker => Path.Combine(Directory, "launch");
@@ -89,7 +95,7 @@ public class PythonManager : IDisposable
                     throw new InvalidOperationException("The server port must be between 1 and 65535.");
 
                 var probeHost = host switch { "0.0.0.0" => "127.0.0.1", "::" => "::1", _ => host };
-                var run = new ServerRun(arguments, probeHost, port);
+                var run = new ServerRun(ServerArguments(arguments), probeHost, port, _config.Paths.Runtime);
                 _run = run;
                 _state = "Starting...";
                 _lastError = string.Empty;
@@ -247,53 +253,30 @@ public class PythonManager : IDisposable
         var vbsPath = Path.Combine(run.Directory, "run_hidden.vbs");
         var bootstrapPath = Path.Combine(run.Directory, "launch.py");
         var argumentsPath = Path.Combine(run.Directory, "args.json");
-        var systemRoot = Environment.GetEnvironmentVariable("SystemRoot") ?? "C:\\Windows";
-        var systemDrive = Environment.GetEnvironmentVariable("SystemDrive") ?? "C:";
-        var pythonDir = Path.GetDirectoryName(_runtime.PythonExePath)!;
-        var workingDir = Path.GetDirectoryName(_runtime.ServerScriptPath)!;
-
+        var cmd = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        var scriptHost = Path.Combine(Environment.SystemDirectory, "wscript.exe");
+        static string BatchPath(string path) => path.Replace("%", "%%");
         File.WriteAllText(batchPath,
             "@echo off\r\n" +
-            $"set \"SYSTEMROOT={systemRoot}\"\r\n" +
-            $"set \"SYSTEMDRIVE={systemDrive}\"\r\n" +
-            "set \"TEMP=%USERPROFILE%\\AppData\\Local\\Temp\"\r\n" +
-            "set \"TMP=%USERPROFILE%\\AppData\\Local\\Temp\"\r\n" +
-            $"set \"PATH={pythonDir};{systemRoot}\\system32;{systemRoot};{systemRoot}\\System32\\Wbem;%PATH%\"\r\n" +
-            $"cd /d \"{workingDir}\"\r\n" +
-            $"\"{_runtime.PythonExePath}\" \"{bootstrapPath}\" \"{run.LaunchMarker}\" \"{run.LauncherPidFile}\" " +
-            $"\"{_runtime.ServerScriptPath}\"");
+            $"\"{BatchPath(_runtime.PythonExePath)}\" -I -B \"{BatchPath(bootstrapPath)}\" " +
+            $"\"{BatchPath(run.LaunchMarker)}\" \"{BatchPath(run.LauncherPidFile)}\" \"{BatchPath(_runtime.ServerScriptPath)}\" " +
+            $"\"{BatchPath(Environment.SystemDirectory)}\"");
         File.WriteAllText(argumentsPath, JsonSerializer.Serialize(run.Arguments));
         File.WriteAllText(vbsPath,
             "Set WshShell = CreateObject(\"WScript.Shell\")\r\n" +
-            $"WshShell.Run \"cmd.exe /c \" & Chr(34) & \"{batchPath}\" & Chr(34), 0, False\r\n");
+            $"WshShell.Run Chr(34) & \"{cmd}\" & Chr(34) & \" /d /v:off /s /c \" & Chr(34) & Chr(34) & \"{batchPath}\" & Chr(34) & Chr(34), 0, False\r\n");
         File.WriteAllText(bootstrapPath, WindowsBootstrap);
         File.WriteAllText(run.LaunchMarker, string.Empty);
         File.WriteAllText(run.LauncherPidFile, string.Empty);
         File.WriteAllText(run.ServerPidFile, string.Empty);
 
         var interactive = new SecurityIdentifier(WellKnownSidType.InteractiveSid, null);
-        var directory = new DirectoryInfo(run.Directory);
-        var accessControl = directory.GetAccessControl();
-        accessControl.AddAccessRule(new FileSystemAccessRule(interactive, FileSystemRights.ReadAndExecute, AccessControlType.Allow));
-        directory.SetAccessControl(accessControl);
-
-        foreach (var path in new[] { batchPath, vbsPath, bootstrapPath, argumentsPath, run.LaunchMarker, run.LauncherPidFile, run.ServerPidFile })
-        {
-            var file = new FileInfo(path);
-            var fileAccess = file.GetAccessControl();
-            var rights = path == run.ServerPidFile || path == run.LauncherPidFile
-                ? FileSystemRights.Modify
-                : FileSystemRights.ReadAndExecute;
-            fileAccess.AddAccessRule(new FileSystemAccessRule(interactive, rights, AccessControlType.Allow));
-            file.SetAccessControl(fileAccess);
-        }
-
         var interactiveName = interactive.Translate(typeof(NTAccount)).Value;
         stopping.ThrowIfCancellationRequested();
         // Even a timed-out scheduler command may have created the task.
         run.TaskCreated = true;
         run.LaunchTimeUtc = DateTime.UtcNow;
-        await RunScheduledTaskCommandAsync("/create", "/tn", TaskName, "/tr", $"wscript.exe \"{vbsPath}\"",
+        await RunScheduledTaskCommandAsync("/create", "/tn", TaskName, "/tr", $"\"{scriptHost}\" \"{vbsPath}\"",
             "/sc", "once", "/st", "00:00", "/ru", interactiveName, "/rl", "HIGHEST", "/f");
         stopping.ThrowIfCancellationRequested();
         await RunScheduledTaskCommandAsync("/run", "/tn", TaskName);
@@ -376,9 +359,12 @@ public class PythonManager : IDisposable
         var info = new ProcessStartInfo(_runtime.PythonExePath)
         {
             UseShellExecute = false,
-            WorkingDirectory = Path.GetDirectoryName(_runtime.ServerScriptPath)!
+            WorkingDirectory = run.Directory
         };
+        info.ArgumentList.Add("-I");
+        info.ArgumentList.Add("-B");
         info.ArgumentList.Add(_runtime.ServerScriptPath);
+        info.Environment["TMPDIR"] = run.Directory;
         foreach (var argument in run.Arguments) info.ArgumentList.Add(argument);
         info.Environment["DISPLAY"] = display;
         if (xauth != null) info.Environment["XAUTHORITY"] = xauth;
@@ -434,14 +420,37 @@ public class PythonManager : IDisposable
         catch (OperationCanceledException) { }
     }
 
+    private List<string> ServerArguments(List<string> configured)
+    {
+        List<string> arguments = ["--data-dir", _config.Paths.Root];
+        if (_config.Paths.IsMachine) arguments.Add("--managed");
+        // Persistent and runtime paths are owned by the daemon, not the legacy configuration.
+        foreach (var option in new[] { "--host", "--port", "--password" })
+            if (DaemonConfigService.ReadPythonArgValues(configured, option) is { } values)
+                arguments.Add($"{option}={string.Join(" ", values)}");
+        if (DaemonConfigService.ReadPythonArgValues(configured, "--disabled-modules") is { Count: > 0 } disabled)
+        {
+            arguments.Add("--disabled-modules");
+            arguments.AddRange(disabled.Where(name => !name.StartsWith('-')));
+        }
+        return arguments;
+    }
+
     internal async Task<string> DumpSchemaAsync(CancellationToken cancellationToken)
     {
         var startInfo = new ProcessStartInfo(_runtime.PythonExePath)
         {
             WorkingDirectory = Path.GetDirectoryName(_runtime.ServerScriptPath)!
         };
+        if (OperatingSystem.IsWindows())
+            startInfo.Environment["PATH"] = string.Join(';', _config.Paths.AppBase, Path.GetDirectoryName(_runtime.PythonExePath),
+                Environment.SystemDirectory, Path.GetDirectoryName(Environment.SystemDirectory));
+        startInfo.ArgumentList.Add("-I");
+        startInfo.ArgumentList.Add("-B");
         startInfo.ArgumentList.Add(_runtime.ServerScriptPath);
         startInfo.ArgumentList.Add("--dump-schema");
+        foreach (var argument in ServerArguments(_config.GetPythonArgs()))
+            startInfo.ArgumentList.Add(argument);
         var (exitCode, output) = await ChildProcess.RunAsync(startInfo, TimeSpan.FromSeconds(30), cancellationToken);
         if (exitCode != 0)
             throw new InvalidOperationException($"Schema export failed (exit code {exitCode}).");
@@ -450,7 +459,7 @@ public class PythonManager : IDisposable
 
     private static async Task RunScheduledTaskCommandAsync(params string[] arguments)
     {
-        var info = new ProcessStartInfo("schtasks.exe");
+        var info = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "schtasks.exe"));
         foreach (var argument in arguments) info.ArgumentList.Add(argument);
         var (exitCode, _) = await ChildProcess.RunAsync(info, TimeSpan.FromSeconds(5));
         if (exitCode != 0)

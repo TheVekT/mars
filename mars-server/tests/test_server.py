@@ -26,27 +26,30 @@ class ServerCommandTests(unittest.TestCase):
         stdout, stderr = io.StringIO(), io.StringIO()
         schema = [{"module_name": "M\u00e1rs"}]
 
-        def load_modules(_):
+        def load_modules(_, **options):
+            self.assertFalse(options["install_dependencies"])
             print("module import output")
 
         with (
             redirect_stdout(stdout),
             redirect_stderr(stderr),
-            patch.object(sys, "argv", ["server.py", "--dump-schema"]),
-            patch.object(server, "LOG_FILE", logfile),
+            patch.object(sys, "argv", ["server.py", "--dump-schema", "--data-dir", str(self.workdir)]),
             patch.object(server, "load_modules", side_effect=load_modules),
             patch.object(server.registry, "generate_schema", return_value=schema),
-            patch.object(server, "elevate_privileges") as elevate,
+            patch.object(server, "is_admin") as is_admin,
         ):
             server.main()
 
-        elevate.assert_not_called()
+        is_admin.assert_not_called()
+        self.assertFalse((self.workdir / "site-packages").exists())
+        self.assertFalse((self.workdir / "runtime").exists())
+        self.assertFalse((self.workdir / "logs").exists())
         self.assertEqual(json.loads(stdout.getvalue()), schema)
         self.assertIn("module import output", stderr.getvalue())
         self.assertEqual(logfile.read_text(encoding="utf-8"), "live server log")
 
     def test_run_failure_removes_pid_and_restores_logging(self):
-        logfile = self.workdir / "server.log"
+        logfile = self.workdir / "logs" / "server.log"
         pidfile = self.workdir / "server.pid"
         original_handlers = logging.getLogger().handlers.copy()
         original_level = logging.getLogger().level
@@ -75,9 +78,7 @@ class ServerCommandTests(unittest.TestCase):
         with (
             redirect_stdout(stdout),
             redirect_stderr(stderr),
-            patch.object(sys, "argv", ["server.py", "--host", "127.0.0.1", "--port", "0", "--pid-file", str(pidfile)]),
-            patch.object(server, "LOG_FILE", logfile),
-            patch.object(server, "elevate_privileges"),
+            patch.object(sys, "argv", ["server.py", "--host", "127.0.0.1", "--port", "0", "--pid-file", str(pidfile), "--data-dir", str(self.workdir)]),
             patch.object(server, "load_modules"),
             patch.object(server, "app"),
             patch.object(server, "lifespan", lifespan),
@@ -102,9 +103,7 @@ class ServerCommandTests(unittest.TestCase):
             listener.listen()
             port = str(listener.getsockname()[1])
             with (
-                patch.object(sys, "argv", ["server.py", "--host", "127.0.0.1", "--port", port, "--pid-file", str(pidfile)]),
-                patch.object(server, "LOG_FILE", self.workdir / "server.log"),
-                patch.object(server, "elevate_privileges"),
+                patch.object(sys, "argv", ["server.py", "--host", "127.0.0.1", "--port", port, "--pid-file", str(pidfile), "--data-dir", str(self.workdir)]),
                 patch.object(server, "load_modules"),
                 patch.object(server, "app"),
                 patch.object(Path, "write_text") as write_pid,
@@ -125,6 +124,9 @@ class ServerCommandTests(unittest.TestCase):
             encoding="utf-8",
         )
 
+    def _write_empty_pip_report(self, command, **_):
+        Path(command[command.index("--report") + 1]).write_text('{"install": []}', encoding="utf-8")
+
     def test_requirements_use_installed_versions_and_environment_markers(self):
         self._installed_distribution("mars-demo", "2.4")
         module = self.workdir / "module.py"
@@ -139,15 +141,16 @@ class ServerCommandTests(unittest.TestCase):
 
         with (
             patch.object(sys, "path", [str(self.workdir), *sys.path]),
-            patch.object(server.subprocess, "check_call") as pip,
+            patch.object(server.subprocess, "check_call", side_effect=self._write_empty_pip_report) as pip,
             self.assertLogs("MARS", level="ERROR") as logs,
         ):
-            server.install_module_dependencies(self.workdir)
+            server.install_module_dependencies(self.workdir, self.workdir, self.workdir)
 
-        self.assertEqual(pip.call_args_list, [
-            call([sys.executable, "-m", "pip", "install", req, "--quiet"], stdout=server.subprocess.DEVNULL)
-            for req in sorted([mismatch, missing, direct])
-        ])
+        self.assertEqual([args[0][-1] for args, _ in pip.call_args_list], sorted([mismatch, missing, direct]))
+        for args, kwargs in pip.call_args_list:
+            self.assertEqual(args[0][:7], [sys.executable, "-I", "-B", "-m", "pip", "--isolated", "install"])
+            self.assertEqual(args[0][7:10], ["--target", str(self.workdir), "--upgrade"])
+            self.assertEqual(kwargs["env"]["PIP_CONFIG_FILE"], os.devnull)
         self.assertIn("Invalid module requirement 'not a requirement'", "\n".join(logs.output))
 
     def test_extras_only_skip_pip_if_selected_dependencies_are_satisfied(self):
@@ -165,13 +168,11 @@ class ServerCommandTests(unittest.TestCase):
 
         with (
             patch.object(sys, "path", [str(self.workdir), *sys.path]),
-            patch.object(server.subprocess, "check_call") as pip,
+            patch.object(server.subprocess, "check_call", side_effect=self._write_empty_pip_report) as pip,
         ):
-            server.install_module_dependencies(self.workdir)
+            server.install_module_dependencies(self.workdir, self.workdir, self.workdir)
 
-        pip.assert_called_once_with(
-            [sys.executable, "-m", "pip", "install", unsatisfied, "--quiet"], stdout=server.subprocess.DEVNULL,
-        )
+        self.assertEqual([args[0][-1] for args, _ in pip.call_args_list], [unsatisfied])
 
     def test_missing_modules_directory_is_not_created_during_discovery(self):
         with patch.object(server, "CURRENT_DIR", self.workdir):
@@ -193,6 +194,7 @@ class ServerCommandTests(unittest.TestCase):
 
         with (
             patch.object(server, "CURRENT_DIR", self.workdir),
+            patch.dict(sys.modules),
             patch.object(server.importlib, "import_module", side_effect=import_module) as importer,
             self.assertLogs("MARS", level="WARNING") as logs,
         ):
@@ -202,16 +204,37 @@ class ServerCommandTests(unittest.TestCase):
         self.assertIn("Unable to read manifest for bad_manifest", "\n".join(logs.output))
         self.assertIn("Failed to load module modules.bad_import", "\n".join(logs.output))
 
-    def test_failed_windows_elevation_is_not_reported_as_success(self):
-        shell = SimpleNamespace(shell32=SimpleNamespace(ShellExecuteW=lambda *args: 5))
-        with (
-            patch.object(server, "is_admin", return_value=False),
-            patch.object(server.platform, "system", return_value="Windows"),
-            patch.object(server.ctypes, "windll", shell, create=True),
-            self.assertLogs("MARS", level="WARNING"),
-        ):
-            with self.assertRaisesRegex(OSError, "ShellExecuteW error 5"):
-                server.elevate_privileges()
+    def test_managed_schema_loads_builtin_first_and_ignores_legacy_modules(self):
+        data_dir = self.workdir / "data"
+        for root, name in ((self.workdir / "builtin-modules", "demo"), (data_dir / "modules", "demo"),
+                           (data_dir / "modules", "user"), (data_dir / "modules", "DISABLED"),
+                           (self.workdir / "modules", "legacy")):
+            package = root / name
+            package.mkdir(parents=True)
+            (package / "__init__.py").touch()
+
+        with (patch.object(server, "CURRENT_DIR", self.workdir), patch.object(sys, "path", sys.path.copy()),
+              patch.dict(sys.modules), patch.object(server.importlib, "import_module") as importer,
+              patch.object(server.subprocess, "check_call") as pip):
+            server.load_modules(["disabled"], data_dir=data_dir, managed=True)
+            self.assertEqual(sys.modules["modules"].__path__, [str(self.workdir / "builtin-modules"), str(data_dir / "modules")])
+        self.assertEqual(importer.call_args_list, [call("modules.demo"), call("modules.user")])
+        pip.assert_not_called()
+
+    def test_pip_upgrade_removes_obsolete_distribution_metadata(self):
+        self._installed_distribution("mars-demo", "1.0")
+        self._installed_distribution("keep-me", "1.0")
+        (self.workdir / "module.py").write_text('__requirements__ = ["mars-demo>=2"]', encoding="utf-8")
+
+        def pip(command, **kwargs):
+            self._installed_distribution("mars-demo", "2.0")
+            report = Path(command[command.index("--report") + 1])
+            report.write_text(json.dumps({"install": [{"metadata": {"name": "Mars.Demo", "version": "2.0"}}]}), encoding="utf-8")
+
+        with patch.object(server.subprocess, "check_call", side_effect=pip), patch.object(sys, "path", [str(self.workdir), *sys.path]):
+            server.install_module_dependencies(self.workdir, self.workdir, self.workdir)
+            self.assertEqual(server.importlib.metadata.version("mars-demo"), "2.0")
+        self.assertTrue((self.workdir / "keep_me-1.0.dist-info").is_dir())
 
 
 class ShutdownTests(unittest.IsolatedAsyncioTestCase):

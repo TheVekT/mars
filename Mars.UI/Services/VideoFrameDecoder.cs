@@ -26,7 +26,7 @@ public class VideoFrameDecoder : IDisposable
 
         var psi = new ProcessStartInfo
         {
-            FileName = "ffmpeg",
+            FileName = InstalledTools.MediaExecutable("ffmpeg"),
             Arguments = "-f h264 -probesize 32768 -analyzeduration 0 -fflags nobuffer+fastseek -flags low_delay -flags2 fast " +
                         "-i pipe:0 -f rawvideo -pix_fmt bgra -threads 1 -vsync passthrough pipe:1",
             RedirectStandardInput = true,

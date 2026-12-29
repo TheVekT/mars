@@ -37,8 +37,40 @@
     </Window.DataTemplates>
 
 
-    <Grid>
-        <Grid IsVisible="True" x:Name="StartScreen">
+    <Grid RowDefinitions="Auto,*">
+        <StackPanel HorizontalAlignment="Right" Orientation="Horizontal">
+            <StackPanel IsVisible="{Binding Updates.HasStatus}" Margin="12,6" Orientation="Horizontal" Spacing="4">
+                <TextBlock
+                    AutomationProperties.LiveSetting="Polite"
+                    FontSize="13"
+                    MaxWidth="610"
+                    Text="{Binding Updates.StatusText}"
+                    TextWrapping="Wrap"
+                    VerticalAlignment="Center" />
+                <Button
+                    AutomationProperties.Name="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[AppUpdate.DismissStatus]}"
+                    Command="{Binding Updates.DismissStatusCommand}"
+                    Content="×"
+                    IsVisible="{Binding Updates.CanDismissStatus}"
+                    Padding="8,4"
+                    ToolTip.Tip="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[AppUpdate.DismissStatus]}" />
+            </StackPanel>
+            <StackPanel IsVisible="{Binding Updates.IsUpdateAvailable}" Margin="12,6" Orientation="Horizontal" Spacing="4">
+                <Button
+                    Classes="accent"
+                    Command="{Binding Updates.ApplyCommand}"
+                    Content="{Binding Updates.UpdateText}"
+                    FontSize="13"
+                    Padding="10,4" />
+                <Button
+                    AutomationProperties.Name="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[AppUpdate.DismissUpdate]}"
+                    Command="{Binding Updates.DismissUpdateCommand}"
+                    Content="×"
+                    Padding="8,4"
+                    ToolTip.Tip="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[AppUpdate.DismissUpdate]}" />
+            </StackPanel>
+        </StackPanel>
+        <Grid Grid.Row="1" IsVisible="True" x:Name="StartScreen">
             <StackPanel
                 HorizontalAlignment="Center"
                 Spacing="5"
@@ -86,7 +118,7 @@
                 Text="v. 1.0.0"
                 VerticalAlignment="Bottom" />
         </Grid>
-        <Grid IsVisible="False" x:Name="MainScreenContainer">
+        <Grid Grid.Row="1" IsVisible="False" x:Name="MainScreenContainer">
             <Grid ColumnDefinitions="Auto,*">
                 <Border
                     Background="{DynamicResource SystemControlBackgroundChromeMediumLowBrush}"

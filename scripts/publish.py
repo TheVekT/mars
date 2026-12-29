@@ -23,16 +23,25 @@ RUNTIMES = {
 PROJECTS = ("Mars.Daemon", "Mars.CLI", "Mars.UI")
 
 
-def runtime_archive(rid, work, download):
-    name, digest = RUNTIMES[rid]
-    archive = ROOT / "python-runtime" / name
-    if not archive.is_file():
-        if not download:
-            raise ValueError(f"Missing {archive}. Provide the archive or pass --download-runtime.")
-        print(f"Downloading the pinned runtime for {rid}.", flush=True)
-        archive = work / name
-        with urlopen(f"{RUNTIME_RELEASE}/python-runtime-{name}", timeout=120) as response, archive.open("wb") as output:
-            shutil.copyfileobj(response, output)
+def runtime_archive(args, work):
+    name, digest = RUNTIMES[args.rid]
+    if args.runtime_dir:
+        asset = "win64.zip" if args.rid == "win-x64" else "linux-x64.tar.gz"
+        archive = args.runtime_dir / f"python-runtime-{asset}"
+        sums = (args.runtime_dir / "SHA256SUMS.txt").read_text(encoding="ascii")
+        digests = re.findall(rf"^([a-fA-F0-9]{{64}}) [ *]{re.escape(archive.name)}$", sums, re.MULTILINE)
+        if len(digests) != 1:
+            raise ValueError(f"Expected exactly one SHA-256 entry for {archive.name}.")
+        digest = digests[0].lower()
+    else:
+        archive = ROOT / "python-runtime" / name
+        if not archive.is_file():
+            if not args.download_runtime:
+                raise ValueError(f"Missing {archive}. Provide the archive or pass --download-runtime.")
+            print(f"Downloading the pinned runtime for {args.rid}.", flush=True)
+            archive = work / name
+            with urlopen(f"{RUNTIME_RELEASE}/python-runtime-{name}", timeout=120) as response, archive.open("wb") as output:
+                shutil.copyfileobj(response, output)
     with archive.open("rb") as source:
         if hashlib.file_digest(source, "sha256").hexdigest() != digest:
             raise ValueError(f"Unexpected SHA-256 for {archive}.")
@@ -119,7 +128,7 @@ def publish(args):
 
     with tempfile.TemporaryDirectory(prefix=f".{args.rid}-", dir=output) as temp:
         work = Path(temp)
-        runtime = runtime_archive(args.rid, work, args.download_runtime)
+        runtime = runtime_archive(args, work)
         payload = work / "payload"
         payload.mkdir()
         for project in PROJECTS:
@@ -133,17 +142,23 @@ def publish(args):
         shutil.copy2(ROOT / "LICENSE", payload / "LICENSE")
         python = add_runtime(runtime, args.rid, payload)
         smoke_test(payload, python, args.rid)
-        write_archive(payload, work / filename, args.rid)
+        if not args.stage_only:
+            write_archive(payload, work / filename, args.rid)
         payload.rename(final_payload)
-        (work / filename).replace(output / filename)
-    print(f"Payload: {final_payload}\nArchive: {output / filename}")
+        if not args.stage_only:
+            (work / filename).replace(output / filename)
+            print(f"Archive: {output / filename}")
+    print(f"Payload: {final_payload}")
 
 
 def main():
     parser = argparse.ArgumentParser(description="Build one native MARS distribution.")
     parser.add_argument("rid", choices=RUNTIMES)
     parser.add_argument("--version", required=True)
-    parser.add_argument("--download-runtime", action="store_true")
+    runtime = parser.add_mutually_exclusive_group()
+    runtime.add_argument("--download-runtime", action="store_true", help="Download the legacy pinned runtime.")
+    runtime.add_argument("--runtime-dir", type=Path, help="Directory with CI runtime assets and SHA256SUMS.txt.")
+    parser.add_argument("--stage-only", action="store_true", help="Prepare the payload without creating a portable archive.")
     parser.add_argument("--dotnet", default="dotnet")
     args = parser.parse_args()
     if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", args.version):

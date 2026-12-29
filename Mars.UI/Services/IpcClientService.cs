@@ -2,13 +2,14 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using Mars.Shared.Ipc;
 using Mars.Shared.Models;
 
 namespace Mars.UI.Services;
 
-public interface IIpcClientService
+public interface IIpcClientService : IUpdateClientService
 {
     Task<DaemonStatus?> GetStatusAsync();
     Task<DaemonStatus?> StartServerAsync();
@@ -30,15 +31,22 @@ public interface IIpcClientService
     Task<bool> SetPortAsync(string port);
 }
 
+public interface IUpdateClientService
+{
+    Task<UpdateCheckResult?> CheckForUpdateAsync(CancellationToken cancellationToken);
+    Task<UpdateStatus?> GetUpdateStatusAsync(CancellationToken cancellationToken);
+    Task<bool> ApplyUpdateAsync(string version, CancellationToken cancellationToken);
+}
+
 public class IpcClientService : IIpcClientService
 {
     private readonly DaemonPipeClient _pipe = new();
 
-    private async Task<IpcResponse?> SendCommandAsync(string command, string payload = "")
+    private async Task<IpcResponse?> SendCommandAsync(string command, string payload = "", CancellationToken cancellationToken = default)
     {
         try
         {
-            return await _pipe.SendAsync(new IpcRequest { Command = command, Payload = payload });
+            return await _pipe.SendAsync(new IpcRequest { Command = command, Payload = payload }, cancellationToken);
         }
         catch (Exception ex) when (ex is IOException or TimeoutException or JsonException or UnauthorizedAccessException)
         {
@@ -52,9 +60,18 @@ public class IpcClientService : IIpcClientService
 
     public Task<DaemonStatus?> StopServerAsync() => ReadDataAsync<DaemonStatus>("STOP");
 
-    private async Task<T?> ReadDataAsync<T>(string command) where T : class
+    public Task<UpdateCheckResult?> CheckForUpdateAsync(CancellationToken cancellationToken) =>
+        ReadDataAsync<UpdateCheckResult>(UpdateCommands.Check, cancellationToken);
+
+    public Task<UpdateStatus?> GetUpdateStatusAsync(CancellationToken cancellationToken) =>
+        ReadDataAsync<UpdateStatus>(UpdateCommands.Status, cancellationToken);
+
+    public async Task<bool> ApplyUpdateAsync(string version, CancellationToken cancellationToken) =>
+        (await SendCommandAsync(UpdateCommands.Apply, version, cancellationToken))?.IsSuccess == true;
+
+    private async Task<T?> ReadDataAsync<T>(string command, CancellationToken cancellationToken = default) where T : class
     {
-        var response = await SendCommandAsync(command);
+        var response = await SendCommandAsync(command, cancellationToken: cancellationToken);
         if (response?.IsSuccess != true || string.IsNullOrWhiteSpace(response.Data))
             return null;
 

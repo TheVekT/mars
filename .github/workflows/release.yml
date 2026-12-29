@@ -1,0 +1,141 @@
+name: Package MARS release
+
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mars-release-${{ github.ref }}
+
+env:
+  RUNTIME_TAG: runtime-py3.12
+  DOTNET_VERSION: '8.0.428'
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  BUILD_PYTHON_VERSION: '3.12.10'
+  VELOPACK_VERSION: '1.2.161'
+  FFMPEG_URL: https://github.com/GyanD/codexffmpeg/releases/download/8.0.1/ffmpeg-8.0.1-essentials_build.zip
+  FFMPEG_SHA256: e2aaeaa0fdbc397d4794828086424d4aaa2102cef1fb6874f6ffd29c0b88b673
+  NFPM_URL: https://github.com/goreleaser/nfpm/releases/download/v2.44.1/nfpm_2.44.1_amd64.deb
+  NFPM_SHA256: 69d64e7dd83091d6f3bf221683e3b6f80d16c628e08afaa538f8bda61e4e9fcd
+
+jobs:
+  version:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - id: version
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            if (!$env:GITHUB_REF_NAME.StartsWith('v')) { throw 'Expected a v-prefixed SemVer tag.' }
+            $version = $env:GITHUB_REF_NAME.Substring(1)
+          } else {
+            $version = ([xml](Get-Content -Raw Directory.Build.props)).Project.PropertyGroup.VersionPrefix
+          }
+          # Build metadata isn't part of a package version and can collide with another tag.
+          if ($version -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$') {
+            throw 'Expected MAJOR.MINOR.PATCH with an optional SemVer prerelease.'
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+  package:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            rid: win-x64
+            runtime: win64.zip
+          - os: ubuntu-22.04
+            rid: linux-x64
+            runtime: linux-x64.tar.gz
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    env:
+      MARS_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: ${{ env.BUILD_PYTHON_VERSION }}
+      - name: Stage and smoke-test app payload
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MARS_RID: ${{ matrix.rid }}
+          RUNTIME_ASSET: python-runtime-${{ matrix.runtime }}
+        run: |
+          gh release download $env:RUNTIME_TAG --dir artifacts/runtime --pattern $env:RUNTIME_ASSET --pattern SHA256SUMS.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Download failed; publish the Python runtime prerelease first.' }
+          python scripts/publish.py $env:MARS_RID --version $env:MARS_VERSION --runtime-dir artifacts/runtime --stage-only
+          if ($LASTEXITCODE -ne 0) { throw 'App staging failed.' }
+      - name: Build PerMachine MSI and update packages
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./packaging/windows/pack.ps1
+      - name: Smoke-test MSI install and uninstall
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./packaging/windows/smoke.ps1
+      - name: Build and check Debian package
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          mkdir -p artifacts/release
+          curl --fail --silent --show-error --location --retry 3 "$NFPM_URL" -o artifacts/nfpm.deb
+          printf '%s  %s\n' "$NFPM_SHA256" artifacts/nfpm.deb | sha256sum -c -
+          dpkg-deb -x artifacts/nfpm.deb artifacts/nfpm
+          deb="artifacts/release/mars_${MARS_VERSION}_amd64.deb"
+          artifacts/nfpm/usr/bin/nfpm package --config packaging/linux/nfpm.yaml --packager deb --target "$deb"
+          bash packaging/linux/smoke.sh "$deb"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-${{ matrix.rid }}
+          path: artifacts/release/*
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: [version, package]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      MARS_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: release-*
+          path: release
+          merge-multiple: true
+      - name: Publish complete release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: release
+        shell: bash
+        run: |
+          sha256sum -- * > SHA256SUMS.txt
+          options=(--latest=true)
+          if [[ "$MARS_VERSION" == *-* ]]; then options=(--prerelease --latest=false); fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --generate-notes --draft -- *
+          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false "${options[@]}"

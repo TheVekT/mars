@@ -19,6 +19,8 @@
                           Condition="'$(RuntimeIdentifier)' != 'win-x64'" />
         <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="8.0.1"
                           Condition="'$(RuntimeIdentifier)' != 'linux-x64'" />
+        <PackageReference Include="Velopack" Version="1.2.161"
+                          Condition="'$(RuntimeIdentifier)' != 'linux-x64'" />
         <ProjectReference Include="..\Mars.Shared\Mars.Shared.csproj" />
     </ItemGroup>
 
@@ -27,6 +29,9 @@
               Link="mars-server\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
         <None Include="..\mars-server\mars\**\*.py"
               Link="mars-server\mars\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+        <None Include="..\mars-server\builtin-modules\**\*"
+              Exclude="..\mars-server\builtin-modules\**\__pycache__\**;..\mars-server\builtin-modules\**\*.pyc"
+              Link="mars-server\builtin-modules\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     </ItemGroup>
 
     <ItemGroup>

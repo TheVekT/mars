@@ -24,23 +24,24 @@ While the core requires no external dependencies, specific hardware-interacting 
 
 You can download the latest release from the [Releases](../../releases) page.
 
-### 1. Recommended Method (Installers)
-The easiest way to deploy MARS. The installers automatically register the background daemon as a system service, update system `PATH` variables, and bundle core dependencies like FFmpeg.
+- **Windows (`.msi`):** Install the x64 Velopack MSI as an administrator. It installs for all users in Program Files, registers the `MarsDaemon` service and adds a Start Menu shortcut and `mars` to the system `PATH`. FFmpeg and FFplay are bundled. Open a new terminal after install to pick up `PATH`.
+- **Linux (`.deb`):** Install the amd64 package using `sudo apt install ./mars_<version>_amd64.deb` (replace `<version>` with the release version). It installs to `/opt/mars`, pulls in FFmpeg and registers `marsdaemon.service`.
 
-- **Windows (`.exe`):** Download `MARS_Setup_v1.0.0.exe` and run it. It will automatically bundle FFmpeg and register the `MarsDaemon` Windows Service.
-- **Linux (`.deb`):** Download `mars-remote-system_1.0.0_amd64.deb` and run:
-  ```bash
-  sudo apt install ./mars-remote-system_1.0.0_amd64.deb
-  ```
-  This package will automatically resolve and install ffmpeg via apt, set executable permissions, and configure the systemd daemon.
+Server state (configuration, logs, user modules and Python packages) lives in `%ProgramData%\MARS` on Windows and `/var/lib/mars` on Linux. Updates preserve that state. User modules and packages are loaded by the system service, so do not grant ordinary users write access to those directories. On Linux, read the protected server log with `sudo tail -f /var/lib/mars/logs/server.log`.
 
-### 2. Manual Setup (Raw Binaries)
-For advanced users who prefer standalone binaries without automated installation. Download `MARS_v1.0.0_Windows_Binaries.zip` or `MARS_v1.0.0_Linux_Binaries.tar.gz`.
+**Migrating from Inno Setup:** Before uninstalling the old Windows package, stop `MarsDaemon` and back up the old `mars-server\modules` folder, logs, and daemon `server.conf` (under the old service account's `LocalAppData\MarsApp`). The legacy uninstaller deletes its application directory. Install the MSI, then restore any missing data into the new system state directory as administrator, with the service stopped. Do not run the legacy uninstaller after installing the MSI: both manage the same service name.
 
-**Requirements for raw binaries:**
-- You must manually execute the daemon executable with Administrator/Root privileges.
-- On Linux, extract the `tar.gz` with a tool that preserves executable permissions.
-- You must manually install ffmpeg and ensure it is available in your system's PATH for both the server machine and the client machine.
+**Migrating from the old `mars-remote-system` Debian package:** Back up the legacy configuration, modules, and logs before removing the old package; its removal script deletes `/opt/mars`. Remove it before installing `mars`, then stop `marsdaemon.service` while restoring missing data into `/var/lib/mars` as root. Do not install both packages together.
+
+**Updating:** The desktop checks for updates at startup and every five minutes unless disabled in Settings. Select the version in the header to install it. Windows requests UAC and closes the desktop app before replacing files; reopen it from the Start Menu afterward. Linux requests administrator approval through `pkexec` when a desktop authentication agent is available. On either platform, the CLI can check and show status without elevation; apply from an elevated terminal or with `sudo`:
+
+```text
+mars --check-update
+mars --apply-update 1.2.3
+mars --update-status
+```
+
+Only installed MSI and Debian builds support automatic updates. For portable development builds, stage a fresh copy instead.
 
 ## MARS Hub (Module Marketplace)
 
@@ -83,11 +84,9 @@ python3.12 scripts/publish.py linux-x64 --version 1.0.0 --download-runtime
 
 For an offline runtime input, put the matching asset from [v1.0.0](../../releases/tag/v1.0.0) at `python-runtime/win64.zip` or `python-runtime/linux.tar.gz` and omit `--download-runtime`. The script verifies the archive against its pinned SHA-256. Restoring .NET dependencies still requires a NuGet cache or feed.
 
-The installer input is `artifacts/publish/<rid>/`; the ZIP or tar.gz is written beside it. Move or remove the previous staging directory before republishing that RID. The package preserves the previous top-level executable names and `mars-server`/`python-runtime` paths. Point the Inno Setup draft at `artifacts/publish/win-x64/` and stage `artifacts/publish/linux-x64/` for the nFPM draft. The GitHub Actions workflow tests and uploads both native archives, but does not publish a GitHub release or build service installers.
+The installer input is `artifacts/publish/<rid>/`; the ZIP or tar.gz is written beside it unless `--stage-only` is passed. Move or remove the previous staging directory before republishing that RID. Publishes never include local modules, configuration, logs, or Python bytecode caches.
 
-### Updating later
-
-The staging directory is the input for a future updater, not a place to run a persistent installation. Publish does not include local modules, config, logs, or cached Python bytecode from the working tree. Keep the application identity and version scheme stable before producing the first Velopack release. Installing updates will also need service stop/restart, migration of existing modules and logs out of the versioned application directory, and isolation of module dependencies from the bundled Python runtime. Velopack feeds, package signing, and delta packages are not implemented here.
+GitHub Actions publishes the reusable Python 3.12 archives to the `runtime-py3.12` prerelease. Publish or refresh that prerelease before tagging an app release. Pushing a `vMAJOR.MINOR.PATCH` tag builds and smoke-tests both native installers before publishing them together with Velopack feeds and `SHA256SUMS.txt`. Windows deltas are produced when a prior Velopack release exists; the first release has only a full update package. Checksums verify downloaded bytes; they are not code signatures.
 
 ## License
 This project is licensed under the MIT License; see [LICENSE](LICENSE).

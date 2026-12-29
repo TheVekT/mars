@@ -1,0 +1,146 @@
+name: Build Python 3.12 runtimes
+
+on:
+  push:
+    paths:
+      - .github/workflows/build-runtimes.yml
+      - mars-server/requirements.txt
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runtime-py3.12
+
+# The runtime release is an input to tagged builds. Publish only successful builds from the default branch.
+env:
+  RUNTIME_TAG: runtime-py3.12
+  WIN_PYTHON_URL: https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip
+  WIN_PYTHON_SHA256: 4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3
+  GET_PIP_URL: https://raw.githubusercontent.com/pypa/get-pip/3897b07008457fda1295d51757966f9190d612b1/public/get-pip.py
+  GET_PIP_SHA256: 5e94c07a6edd97b0253953e677990add4f01a9ae5a56ee3ff00fbfa17156985f
+  PIP_WHEEL_URL: https://files.pythonhosted.org/packages/de/f0/c81e05b613866b76d2d1066490adf1a3dbc4ee9d9c839961c3fc8a6997af/pip-26.0.1-py3-none-any.whl
+  PIP_WHEEL_SHA256: bdb1b08f4274833d62c1aa29e20907365a2ceb950410df15fc9521bad440122b
+  SETUPTOOLS_WHEEL_URL: https://files.pythonhosted.org/packages/9d/76/f789f7a86709c6b087c5a2f52f911838cad707cc613162401badc665acfe/setuptools-82.0.1-py3-none-any.whl
+  SETUPTOOLS_WHEEL_SHA256: a59e362652f08dcd477c78bb6e7bd9d80a7995bc73ce773050228a348ce2e5bb
+  WHEEL_URL: https://files.pythonhosted.org/packages/87/22/b76d483683216dde3d67cba61fb2444be8d5be289bf628c13fc0fd90e5f9/wheel-0.46.3-py3-none-any.whl
+  WHEEL_SHA256: 4b399d56c9d9338230118d705d9737a2a468ccca63d5e813e2a4fc7815d8bc4d
+  LINUX_PYTHON_URL: https://github.com/astral-sh/python-build-standalone/releases/download/20260414/cpython-3.12.13%2B20260414-x86_64-unknown-linux-gnu-install_only.tar.gz
+  LINUX_PYTHON_SHA256: cdcf8724d46e4857f8db5ee9f4252dc2f5da34f7940294ec6b312389dd3f41e0
+  EVDEV_URL: https://files.pythonhosted.org/packages/63/fe/a17c106a1f4061ce83f04d14bcedcfb2c38c7793ea56bfb906a6fadae8cb/evdev-1.9.2.tar.gz
+  EVDEV_SHA256: 5d3278892ce1f92a74d6bf888cc8525d9f68af85dbe336c95d1c87fb8f423069
+  PIP_DISABLE_PIP_VERSION_CHECK: '1'
+  PIP_NO_CACHE_DIR: '1'
+
+jobs:
+  runtime:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            asset: win64.zip
+          - os: ubuntu-22.04
+            asset: linux-x64.tar.gz
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build Windows embedded runtime
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          function Get-VerifiedFile($Url, $Sha256, $Path) {
+            Invoke-WebRequest $Url -OutFile $Path
+            if ((Get-FileHash $Path -Algorithm SHA256).Hash -ne $Sha256) {
+              throw "SHA-256 mismatch: $Path"
+            }
+          }
+          New-Item -ItemType Directory -Path artifacts/runtime | Out-Null
+          Get-VerifiedFile $env:WIN_PYTHON_URL $env:WIN_PYTHON_SHA256 artifacts/runtime/python.zip
+          Get-VerifiedFile $env:GET_PIP_URL $env:GET_PIP_SHA256 artifacts/runtime/get-pip.py
+          $pipWheel = "artifacts/runtime/$($env:PIP_WHEEL_URL.Split('/')[-1])"
+          $setuptoolsWheel = "artifacts/runtime/$($env:SETUPTOOLS_WHEEL_URL.Split('/')[-1])"
+          $wheel = "artifacts/runtime/$($env:WHEEL_URL.Split('/')[-1])"
+          Get-VerifiedFile $env:PIP_WHEEL_URL $env:PIP_WHEEL_SHA256 $pipWheel
+          Get-VerifiedFile $env:SETUPTOOLS_WHEEL_URL $env:SETUPTOOLS_WHEEL_SHA256 $setuptoolsWheel
+          Get-VerifiedFile $env:WHEEL_URL $env:WHEEL_SHA256 $wheel
+          Expand-Archive artifacts/runtime/python.zip artifacts/runtime/python
+          @('python312.zip', '.', 'Lib/site-packages', 'import site') |
+            Set-Content -Encoding ascii artifacts/runtime/python/python312._pth
+          $python = 'artifacts/runtime/python/python.exe'
+          & $python artifacts/runtime/get-pip.py --no-index --find-links artifacts/runtime --no-compile 'pip==26.0.1'
+          if ($LASTEXITCODE -ne 0) { throw 'pip bootstrap failed' }
+          & $python -m pip install --no-index --no-deps --no-compile $setuptoolsWheel $wheel
+          if ($LASTEXITCODE -ne 0) { throw 'bootstrap dependency installation failed' }
+          & $python -m pip install --no-cache-dir --no-compile --only-binary=:all: -r mars-server/requirements.txt
+          if ($LASTEXITCODE -ne 0) { throw 'runtime dependency installation failed' }
+          & $python -m pip check
+          if ($LASTEXITCODE -ne 0) { throw 'runtime dependency check failed' }
+          & $python -B mars-server/server.py --dump-schema | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'runtime smoke test failed' }
+          Remove-Item -Recurse -Force artifacts/runtime/python/Scripts
+          Get-ChildItem artifacts/runtime/python -Directory -Filter __pycache__ -Recurse |
+            Remove-Item -Recurse -Force
+          tar.exe -acf artifacts/runtime/python-runtime-win64.zip -C artifacts/runtime/python .
+          if ($LASTEXITCODE -ne 0) { throw 'runtime archive creation failed' }
+      - name: Build Linux standalone runtime
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends clang build-essential linux-libc-dev
+          mkdir -p artifacts/runtime
+          cd artifacts/runtime
+          curl --fail --silent --show-error --location --retry 3 "$LINUX_PYTHON_URL" -o python.tar.gz
+          curl --fail --silent --show-error --location --retry 3 "$EVDEV_URL" -o evdev-1.9.2.tar.gz
+          printf '%s  %s\n' "$LINUX_PYTHON_SHA256" python.tar.gz "$EVDEV_SHA256" evdev-1.9.2.tar.gz | sha256sum -c -
+          tar -xzf python.tar.gz
+          chmod +x python/bin/python python/bin/python3
+          python/bin/python -m pip install --no-cache-dir --no-compile --only-binary=:all: -r ../../mars-server/requirements.txt
+          printf '%s\n' 'setuptools==82.0.1' > build-constraints.txt
+          python/bin/python -m pip install --no-cache-dir --no-compile --no-deps \
+            --build-constraint build-constraints.txt ./evdev-1.9.2.tar.gz
+          python/bin/python -m pip check
+          python/bin/python -B -c 'import evdev'
+          python/bin/python -B ../../mars-server/server.py --dump-schema >/dev/null
+          find python -type d -name __pycache__ -prune -exec rm -rf -- {} +
+          tar -czf python-runtime-linux-x64.tar.gz -C python .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: python-runtime-${{ matrix.asset }}
+          path: artifacts/runtime/python-runtime-${{ matrix.asset }}
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    needs: runtime
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: python-runtime-*
+          path: runtime
+          merge-multiple: true
+      - name: Publish the runtime prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: runtime
+        run: |
+          sha256sum python-runtime-linux-x64.tar.gz python-runtime-win64.zip > SHA256SUMS.txt
+          if gh release view "$RUNTIME_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RUNTIME_TAG" python-runtime-linux-x64.tar.gz python-runtime-win64.zip SHA256SUMS.txt \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$RUNTIME_TAG" python-runtime-linux-x64.tar.gz python-runtime-win64.zip SHA256SUMS.txt \
+              --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title 'Python 3.12 runtimes' \
+              --notes 'Bundled Python runtimes for MARS release builds.' --draft --prerelease --latest=false
+          fi
+          gh release edit "$RUNTIME_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease --latest=false

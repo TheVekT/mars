@@ -12,6 +12,7 @@ public class IpcServerWorker : BackgroundService
 {
     private readonly PythonManager _pythonManager;
     private readonly ModulesService _modulesService;
+    private readonly UpdateService? _updates;
     private readonly string _pipeName;
     private int _commandInProgress;
     private const int MaxConnections = 8;
@@ -20,11 +21,12 @@ public class IpcServerWorker : BackgroundService
     public IpcServerWorker(PythonManager pythonManager, ModulesService modulesService)
         : this(pythonManager, modulesService, DaemonPipeClient.PipeName) { }
 
-    internal IpcServerWorker(PythonManager pythonManager, ModulesService modulesService, string pipeName)
+    internal IpcServerWorker(PythonManager pythonManager, ModulesService modulesService, string pipeName, UpdateService? updates = null)
     {
         _pythonManager = pythonManager;
         _modulesService = modulesService;
         _pipeName = pipeName;
+        _updates = updates;
     }
 
     protected override Task ExecuteAsync(CancellationToken stoppingToken)
@@ -53,7 +55,7 @@ public class IpcServerWorker : BackgroundService
                 deadline.CancelAfter(PipeIoTimeout);
                 var command = await reader.ReadLineAsync(deadline.Token);
                 deadline.CancelAfter(Timeout.InfiniteTimeSpan);
-                var response = await ProcessCommandAsync(command, stoppingToken);
+                var response = await ProcessCommandAsync(command, pipeServer, stoppingToken);
                 deadline.CancelAfter(PipeIoTimeout);
                 await pipeServer.WriteAsync(Encoding.UTF8.GetBytes(response + Environment.NewLine), deadline.Token);
             }
@@ -114,7 +116,7 @@ public class IpcServerWorker : BackgroundService
         }
     }
 
-    private async Task<string> ProcessCommandAsync(string? rawRequest, CancellationToken cancellationToken)
+    private async Task<string> ProcessCommandAsync(string? rawRequest, NamedPipeServerStream pipe, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(rawRequest))
             return JsonSerializer.Serialize(new IpcResponse { IsSuccess = false, Message = "Empty request" });
@@ -134,7 +136,7 @@ public class IpcServerWorker : BackgroundService
 
         var command = request.Command.ToUpperInvariant();
         // Keep status and stop responsive without overlapping commands that touch module or configuration state.
-        bool serialized = command is not ("STATUS" or "STOP");
+        bool serialized = command is not ("STATUS" or "STOP" or UpdateCommands.Status or UpdateCommands.Check or UpdateCommands.Apply);
         if (serialized && Interlocked.Exchange(ref _commandInProgress, 1) != 0)
             return JsonSerializer.Serialize(new IpcResponse { IsSuccess = false, Message = "The daemon is busy. Retry the command shortly." });
 
@@ -151,6 +153,25 @@ public class IpcServerWorker : BackgroundService
                     break;
                 case "STATUS":
                     response = new IpcResponse { IsSuccess = true, Data = GetStatus() };
+                    break;
+                case UpdateCommands.Check when _updates != null:
+                    using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+                    {
+                        deadline.CancelAfter(TimeSpan.FromSeconds(20));
+                        response = new IpcResponse { IsSuccess = true, Data = JsonSerializer.Serialize(await _updates.CheckAsync(deadline.Token)) };
+                    }
+                    break;
+                case UpdateCommands.Status when _updates != null:
+                    response = new IpcResponse { IsSuccess = true, Data = JsonSerializer.Serialize(_updates.GetStatus()) };
+                    break;
+                case UpdateCommands.Apply when _updates != null:
+                    if (!UpdatePeer.CanApply(pipe))
+                    {
+                        response = new IpcResponse { IsSuccess = false, Message = "Applying updates requires Administrator or root rights." };
+                        break;
+                    }
+                    _updates.Start(request.Payload);
+                    response = new IpcResponse { IsSuccess = true, Message = "Update queued." };
                     break;
                 case "DUMP-SCHEMA":
                     response = new IpcResponse { IsSuccess = true, Data = await _pythonManager.DumpSchemaAsync(cancellationToken) };

@@ -2,6 +2,7 @@ using System;
 using Avalonia;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Markup.Xaml;
+using Avalonia.Threading;
 using Launcher.Core.Services.IO;
 using Mars.UI.Services;
 using Mars.UI.Stores;
@@ -41,7 +42,12 @@ public partial class App : Application
         services.AddSingleton<SettingsViewModel>();
         services.AddSingleton<ConnectionViewModel>();
         services.AddSingleton<ServerViewModel>();
-        
+        services.AddSingleton<UpdateViewModel>();
+        services.AddSingleton<IUpdateClientService>(provider => provider.GetRequiredService<IIpcClientService>());
+        services.AddSingleton<IUpdatePlatform, UpdatePlatform>();
+        if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktopLifetime)
+            services.AddSingleton(desktopLifetime);
+
         var provider = services.BuildServiceProvider();
         Services = provider;
         
@@ -54,10 +60,9 @@ public partial class App : Application
                 provider.Dispose();
                 Services = null!;
             };
-            desktop.MainWindow = new MainWindow
-            {
-                DataContext = Services.GetRequiredService<MainWindowViewModel>(),
-            };
+            var mainWindow = Services.GetRequiredService<MainWindowViewModel>();
+            desktop.MainWindow = new MainWindow { DataContext = mainWindow };
+            Dispatcher.UIThread.Post(mainWindow.Updates.Start);
         }
 
         base.OnFrameworkInitializationCompleted();

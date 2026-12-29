@@ -1,0 +1,21 @@
+#!/bin/sh
+set -e
+
+[ "$1" = configure ] || exit 0
+unit=marsdaemon.service
+
+if deb-systemd-helper --quiet was-enabled "$unit"; then
+    deb-systemd-helper enable "$unit" >/dev/null
+else
+    deb-systemd-helper update-state "$unit" >/dev/null
+fi
+
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+    if [ -n "${2:-}" ]; then
+        # apt runs outside the daemon's unit, so restarting won't kill the upgrade.
+        deb-systemd-invoke restart "$unit"
+    else
+        deb-systemd-invoke start "$unit"
+    fi
+fi

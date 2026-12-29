@@ -14,7 +14,7 @@ namespace Mars.UI.Stores;
 
 public partial class AppStore: ViewModelBase
 {
-    private readonly ISettingsService _settingsService;
+    private readonly ILocalizationService _localization;
     
     public ObservableCollection<LanguageModel> AvailableLanguages { get; } = new();
 
@@ -28,6 +28,9 @@ public partial class AppStore: ViewModelBase
     [ObservableProperty]
     [property: SettingProperty]
     private bool _autoUpdateModules;
+    [ObservableProperty]
+    [property: SettingProperty]
+    private bool _checkForAppUpdates = true;
     [ObservableProperty]
     [property: SettingProperty]
     private bool _useOsCredentials;
@@ -47,17 +50,17 @@ public partial class AppStore: ViewModelBase
     [property: SettingProperty]
     private string _selectedQuality = "optimal";
 
-    public AppStore(ISettingsService settingsService)
+    public AppStore(ISettingsService settingsService, ILocalizationService localization)
     {
-        _settingsService = settingsService;
-        
-        LocalizationService.Instance.GetAvailableLanguages().ForEach(AvailableLanguages.Add);
+        _localization = localization;
+
+        _localization.GetAvailableLanguages().ForEach(AvailableLanguages.Add);
         _selectedLanguage = AvailableLanguages[0];
-        LocalizationService.Instance.LoadLanguage(_selectedLanguage.Code);
-        
+        _localization.LoadLanguage(_selectedLanguage.Code);
+
         SelectedThemeIndex = 0;
         AutoUpdateModules = true;
-        _settingsService.Initialize(this);
+        settingsService.Initialize(this);
     }
     
 
@@ -88,7 +91,7 @@ public partial class AppStore: ViewModelBase
             {
                 _selectedLanguage = actualLanguage;
                 OnPropertyChanged(nameof(SelectedLanguage));
-                LocalizationService.Instance.LoadLanguage(actualLanguage.Code);
+                _localization.LoadLanguage(actualLanguage.Code);
             }
         }
     }
