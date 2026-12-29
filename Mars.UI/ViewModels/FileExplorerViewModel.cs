@@ -36,6 +36,8 @@ public partial class FileExplorerViewModel : ObservableObject
     private string _remoteClipboardMode = "copy";
     
     private CancellationTokenSource? _transferCts;
+    private bool _closed;
+    private int _remoteRefreshVersion;
 
     // --- Dialog delegates (set by code-behind) ---
     public Func<string, Task<bool>>? ShowConfirmDialog { get; set; }
@@ -45,16 +47,15 @@ public partial class FileExplorerViewModel : ObservableObject
 
     public async Task InitializeAsync(string ip, string port, string token)
     {
-        _remoteFs.OnError += msg => ErrorMessage = msg;
-        
         try
         {
             await _remoteFs.ConnectAsync(ip, port, token);
+            if (_closed) return;
             IsConnected = true;
         }
         catch (Exception ex)
         {
-            ErrorMessage = $"Connection failed: {ex.Message}";
+            if (!_closed) ErrorMessage = $"Connection failed: {ex.Message}";
             return;
         }
 
@@ -65,8 +66,14 @@ public partial class FileExplorerViewModel : ObservableObject
 
     public void Cleanup()
     {
+        _closed = true;
+        IsConnected = false;
         _transferCts?.Cancel();
-        _remoteFs.Disconnect();
+        _remoteFs.Dispose();
+        ShowConfirmDialog = null;
+        ShowOverwriteDialog = null;
+        ShowRenameDialog = null;
+        ShowNewFolderDialog = null;
     }
 
     // ===================================================================
@@ -243,12 +250,14 @@ public partial class FileExplorerViewModel : ObservableObject
     private async Task RefreshRemoteAsync()
     {
         if (!IsConnected) return;
+        var refreshVersion = ++_remoteRefreshVersion;
         ErrorMessage = "";
         try
         {
             var (resolvedPath, items) = await _remoteFs.ListDirectoryAsync(
                 string.IsNullOrEmpty(RemotePath) ? null : RemotePath, ShowRemoteHidden);
             
+            if (_closed || refreshVersion != _remoteRefreshVersion) return;
             RemotePath = resolvedPath;
             RemoteItems.Clear();
             foreach (var item in items)
@@ -264,7 +273,10 @@ public partial class FileExplorerViewModel : ObservableObject
                 });
             }
         }
-        catch (Exception ex) { ErrorMessage = ex.Message; }
+        catch (Exception ex)
+        {
+            if (!_closed && refreshVersion == _remoteRefreshVersion) ErrorMessage = ex.Message;
+        }
     }
 
     [RelayCommand]
@@ -416,16 +428,24 @@ public partial class FileExplorerViewModel : ObservableObject
 
     private async Task TransferFilesAsync(List<string> paths, string dest, bool isUpload)
     {
+        if (_closed || _transferCts != null) return;
+
+        using var transfer = new CancellationTokenSource();
+        var ct = transfer.Token;
+        _transferCts = transfer;
         IsTransferring = true;
         TransferProgress = 0;
-        _transferCts = new CancellationTokenSource();
-        var progress = new Progress<double>(p => TransferProgress = p);
+        var progress = new Progress<double>(p =>
+        {
+            if (!_closed && ReferenceEquals(_transferCts, transfer)) TransferProgress = p;
+        });
         bool overwriteAll = false;
 
         try
         {
             for (int i = 0; i < paths.Count; i++)
             {
+                ct.ThrowIfCancellationRequested();
                 string src = paths[i];
                 string name = GetFileName(src);
                 TransferStatus = $"{(isUpload ? "↑" : "↓")} {name} ({i + 1}/{paths.Count})";
@@ -434,16 +454,16 @@ public partial class FileExplorerViewModel : ObservableObject
                 try
                 {
                     if (isUpload)
-                        await _remoteFs.UploadAsync(src, dest, overwriteAll, progress, _transferCts.Token);
+                        await _remoteFs.UploadAsync(src, dest, overwriteAll, progress, ct);
                     else
-                        await _remoteFs.DownloadAsync(src, dest, progress, _transferCts.Token);
+                        await _remoteFs.DownloadAsync(src, dest, progress, ct);
                 }
                 catch (FileExistsException ex)
                 {
                     if (overwriteAll)
                     {
                         if (isUpload)
-                            await _remoteFs.UploadAsync(src, dest, true, progress, _transferCts.Token);
+                            await _remoteFs.UploadAsync(src, dest, true, progress, ct);
                         continue;
                     }
                     
@@ -454,12 +474,12 @@ public partial class FileExplorerViewModel : ObservableObject
                         {
                             case OverwriteResult.Overwrite:
                                 if (isUpload)
-                                    await _remoteFs.UploadAsync(src, dest, true, progress, _transferCts.Token);
+                                    await _remoteFs.UploadAsync(src, dest, true, progress, ct);
                                 break;
                             case OverwriteResult.OverwriteAll:
                                 overwriteAll = true;
                                 if (isUpload)
-                                    await _remoteFs.UploadAsync(src, dest, true, progress, _transferCts.Token);
+                                    await _remoteFs.UploadAsync(src, dest, true, progress, ct);
                                 break;
                             case OverwriteResult.Skip:
                                 continue;
@@ -470,15 +490,24 @@ public partial class FileExplorerViewModel : ObservableObject
                 }
             }
         }
-        catch (OperationCanceledException) { TransferStatus = "Cancelled"; }
-        catch (Exception ex) { ErrorMessage = ex.Message; }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            if (!_closed) ErrorMessage = ex.Message;
+        }
         finally
         {
+            _transferCts = null;
             IsTransferring = false;
             TransferStatus = "";
             TransferProgress = 0;
-            RefreshLocal();
-            if (IsConnected) await RefreshRemoteAsync();
+            if (!_closed)
+            {
+                var error = ErrorMessage;
+                RefreshLocal();
+                if (IsConnected) await RefreshRemoteAsync();
+                if (!string.IsNullOrEmpty(error)) ErrorMessage = error;
+            }
         }
     }
 

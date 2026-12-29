@@ -1,18 +1,16 @@
 using System;
 using System.Diagnostics;
 using System.Threading;
-using System.Threading.Tasks;
 
 namespace Mars.UI.Services;
 
 /// <summary>
 /// Plays raw PCM audio (s16le, mono, 22050Hz) by piping it to FFmpeg/ffplay.
-/// Replaces LibVLC audio to eliminate all imem demuxer errors.
 /// </summary>
 public class AudioPcmPlayer : IDisposable
 {
     private Process? _ffplay;
-    private bool _isMuted = true;
+    private volatile bool _isMuted = true;
 
     public void Start()
     {
@@ -38,12 +36,13 @@ public class AudioPcmPlayer : IDisposable
     /// </summary>
     public void Feed(byte[] data, int offset, int count)
     {
-        if (_isMuted || _ffplay == null) return;
+        var process = _ffplay;
+        if (_isMuted || process == null) return;
         
         try
         {
-            _ffplay.StandardInput.BaseStream.Write(data, offset, count);
-            _ffplay.StandardInput.BaseStream.Flush();
+            process.StandardInput.BaseStream.Write(data, offset, count);
+            process.StandardInput.BaseStream.Flush();
         }
         catch { }
     }
@@ -55,17 +54,14 @@ public class AudioPcmPlayer : IDisposable
 
     public void Dispose()
     {
+        using var process = Interlocked.Exchange(ref _ffplay, null);
+        if (process == null) return;
         try
         {
-            if (_ffplay != null && !_ffplay.HasExited)
-            {
-                try { _ffplay.StandardInput.Close(); } catch { }
-                if (!_ffplay.WaitForExit(1000))
-                    _ffplay.Kill();
-            }
-            _ffplay?.Dispose();
+            if (process.HasExited) return;
+            try { process.StandardInput.Close(); } catch { }
+            if (!process.WaitForExit(1000)) process.Kill();
         }
-        catch { }
-        _ffplay = null;
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
     }
 }

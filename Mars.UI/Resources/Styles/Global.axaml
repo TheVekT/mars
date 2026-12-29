@@ -21,7 +21,6 @@
         <Setter Property="Foreground" Value="White" />
     </Style>
 
-    <!--  Badge Style  -->
     <Style Selector="Border.Badge">
         <Setter Property="Background" Value="{DynamicResource SystemControlBackgroundBaseLowBrush}" />
         <Setter Property="CornerRadius" Value="4" />
@@ -32,7 +31,6 @@
         <Setter Property="Opacity" Value="0.8" />
     </Style>
 
-    <!--  Platform Badge Styles  -->
     <Style Selector="Border.PlatformBadge">
         <Setter Property="CornerRadius" Value="3" />
         <Setter Property="Padding" Value="6,2" />

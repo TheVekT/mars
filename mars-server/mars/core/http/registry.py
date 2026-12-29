@@ -15,10 +15,10 @@ class MarsRegistry:
 
         prefix = module_cls.__mars_prefix__
         module_name = module_cls.__mars_name__
-        
-        instance = module_cls()
-        self._modules[prefix] = instance
+        if prefix in self._modules:
+            raise ValueError(f"HTTP module prefix already registered: {prefix}")
 
+        instance = module_cls()
         module_router = APIRouter(
             prefix=prefix, 
             tags=[module_name],
@@ -36,6 +36,7 @@ class MarsRegistry:
                 )
 
         self.router.include_router(module_router)
+        self._modules[prefix] = instance
 
     def generate_schema(self) -> List[Dict[str, Any]]:
         """Generate the JSON schema for all registered modules and their actions."""

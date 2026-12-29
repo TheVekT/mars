@@ -37,15 +37,18 @@ class MarsWSRegistry:
             raise ValueError(f"Class {module_cls.__name__} must use the @mars_ws_module decorator")
 
         prefix = module_cls.__mars_prefix__
-        instance = module_cls()
-        self._modules[prefix] = instance
+        if prefix in self._modules:
+            raise ValueError(f"WebSocket module prefix already registered: {prefix}")
 
-        for method_name, method in inspect.getmembers(instance, predicate=inspect.ismethod):
+        instance = module_cls()
+        module_router = APIRouter()
+        for _, method in inspect.getmembers(instance, predicate=inspect.ismethod):
             if getattr(method, "__mars_ws_endpoint__", False):
                 full_path = f"{prefix}{method.__mars_ws_path__}"
-                secured_endpoint = with_ws_auth(method)
-                
-                self.router.add_api_websocket_route(full_path, endpoint=secured_endpoint)
+                module_router.add_api_websocket_route(full_path, endpoint=with_ws_auth(method))
+
+        self.router.include_router(module_router)
+        self._modules[prefix] = instance
 
     def generate_schema(self) -> List[Dict[str, Any]]:
         """Generate the JSON schema for discovering websocket capabilities."""

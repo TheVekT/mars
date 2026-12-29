@@ -1,13 +1,12 @@
 using System;
 using System.Threading.Tasks;
+using System.Collections.Generic;
 using System.Collections.ObjectModel;
-using System.IO;
+using System.Collections.Specialized;
+using System.Threading;
 using System.Linq;
-using Avalonia.Controls.Documents;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
-using Launcher.Core.Models;
-using Launcher.Core.Services.IO;
 using Mars.UI.Models;
 using Mars.UI.Services;
 using Mars.UI.Stores;
@@ -15,7 +14,7 @@ using Mars.UI.ViewModels.HttpModules;
 
 namespace Mars.UI.ViewModels;
 
-public partial class ConnectionViewModel: ViewModelBase
+public partial class ConnectionViewModel : ViewModelBase, IDisposable
 {
     private readonly ISessionsService _sessionsService;
     private readonly IMarsApiClient _apiClient;
@@ -70,18 +69,30 @@ public partial class ConnectionViewModel: ViewModelBase
         IsClipboardSyncEnabled = AppStore.ClipboardSync;
         SelectedQuality = AppStore.SelectedQuality;
         
-        Sessions.CollectionChanged += (s, e) => 
+        Sessions.CollectionChanged += OnSessionsChanged;
+        UpdateSessionSubscriptions();
+    }
+
+    private readonly HashSet<SessionViewModel> _observedSessions = new();
+
+    private void OnSessionsChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        UpdateSessionSubscriptions();
+        RefreshSessionVisibility();
+    }
+
+    private void UpdateSessionSubscriptions()
+    {
+        var current = Sessions.ToHashSet();
+        foreach (var session in _observedSessions.Except(current).ToArray())
         {
-            if (e.NewItems != null)
-                foreach (SessionViewModel item in e.NewItems) item.PropertyChanged += OnSessionPropertyChanged;
-            if (e.OldItems != null)
-                foreach (SessionViewModel item in e.OldItems) item.PropertyChanged -= OnSessionPropertyChanged;
-            RefreshSessionVisibility();
-        };
-        
-        foreach (var session in Sessions)
+            session.PropertyChanged -= OnSessionPropertyChanged;
+            _observedSessions.Remove(session);
+        }
+        foreach (var session in current)
         {
-            session.PropertyChanged += OnSessionPropertyChanged;
+            if (_observedSessions.Add(session))
+                session.PropertyChanged += OnSessionPropertyChanged;
         }
     }
 
@@ -101,7 +112,11 @@ public partial class ConnectionViewModel: ViewModelBase
     public bool HasRegularSessions => Sessions.Any(x => !x.IsFavourite);
 
     [RelayCommand]
-    private async Task ConnectAsync(SessionViewModel? sessionViewModel) {
+    private async Task ConnectAsync(SessionViewModel? sessionViewModel)
+    {
+        CancelConnectionAttempt();
+        _connectionCts = new CancellationTokenSource();
+        var ct = _connectionCts.Token;
         string ip = ServerIpAddress;
         string port = ServerPort;
         string token = ""; 
@@ -109,45 +124,45 @@ public partial class ConnectionViewModel: ViewModelBase
         if (string.IsNullOrWhiteSpace(ip)) ip = "localhost";
         if (string.IsNullOrWhiteSpace(port)) port = "8000";
 
-        bool isNewSession = sessionViewModel == null;
-
         if (sessionViewModel == null)
         {
             sessionViewModel = Sessions.FirstOrDefault(x => x.IpAddress == ip && x.Port == port);
         }
+        bool isNewSession = sessionViewModel == null;
         if (sessionViewModel == null)
         {
             var model = new SessionModel
             {
-                Name = $"Unnamed",
+                Name = "Unnamed",
                 IpAddress = ip,
                 Port = port,
                 LastUsedPassword = token,
                 LastConnectedTime = DateTime.Now
             };
             sessionViewModel = new SessionViewModel(model, _sessionsService.TriggerSave);
-            isNewSession = true;
         }
         ip = sessionViewModel.IpAddress;
         port = sessionViewModel.Port;
         token = AppStore.UseLastPassword ? sessionViewModel.LastUsedPassword : token;
 
-        bool success = false;
-        while (!success)
+        while (!ct.IsCancellationRequested)
         {
             try
             {
-                success = await _apiClient.AuthenticateAsync(ip, port, token);
+                bool success = await _apiClient.AuthenticateAsync(ip, port, token, ct);
+                ct.ThrowIfCancellationRequested();
                 if (success)
                 {
                     sessionViewModel.LastConnectedTime = DateTime.Now;
+                    sessionViewModel.LastUsedPassword = token;
                     if (isNewSession) Sessions.Add(sessionViewModel);
                     IsConnected = true;
                     ActiveIpAddress = ip;
                     ActivePort = port;
                     ActiveToken = token;
                     SelectedTabIndex = 1;
-                    _ = LoadModulesAsync(ip, port, token);
+                    ClearModules();
+                    _ = LoadModulesAsync(ip, port, token, ct);
                     break;
                 }
                 else 
@@ -160,7 +175,6 @@ public partial class ConnectionViewModel: ViewModelBase
                             break;
                         }
                         token = newPassword;
-                        sessionViewModel.LastUsedPassword = newPassword;
                     }
                     else
                     {
@@ -168,9 +182,14 @@ public partial class ConnectionViewModel: ViewModelBase
                     }
                 }
             }
-            catch (Exception)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                // In future: show error dialog. For now, stop loop on error.
+                break;
+            }
+            catch (Exception ex)
+            {
+                if (!ct.IsCancellationRequested && ShowMessageDialogAsync is { } showMessage)
+                    await showMessage("Connection failed", ex.Message);
                 break;
             }
         }
@@ -182,7 +201,15 @@ public partial class ConnectionViewModel: ViewModelBase
         if (OpenRemoteControlWindowAsync != null && !IsRemoteControlWindowOpen)
         {
             IsRemoteControlWindowOpen = true;
-            await OpenRemoteControlWindowAsync();
+            try
+            {
+                await OpenRemoteControlWindowAsync();
+            }
+            catch
+            {
+                IsRemoteControlWindowOpen = false;
+                throw;
+            }
         }
     }
 
@@ -213,18 +240,45 @@ public partial class ConnectionViewModel: ViewModelBase
     public ObservableCollection<HttpModuleViewModel> Modules { get; } = new();
 
     private HttpPollingService? _pollingService;
+    private CancellationTokenSource? _connectionCts;
 
     [RelayCommand]
     private void Disconnect()
     {
+        CancelConnectionAttempt();
         IsConnected = false;
         SelectedTabIndex = 0;
-        
-        _pollingService?.StopAll();
+        ActiveIpAddress = ActivePort = ActiveToken = string.Empty;
+        ClearModules();
+    }
+
+    private void CancelConnectionAttempt()
+    {
+        var cts = _connectionCts;
+        _connectionCts = null;
+        cts?.Cancel();
+        cts?.Dispose();
+    }
+
+    private void ClearModules()
+    {
         _pollingService?.Dispose();
         _pollingService = null;
-        Modules.Clear();
         SelectedModule = null;
+        Modules.Clear();
+        IsRemoteControlSupported = false;
+        IsClipboardSyncSupported = false;
+        IsAudioStreamSupported = false;
+        IsFileExplorerSupported = false;
+    }
+
+    public void Dispose()
+    {
+        Sessions.CollectionChanged -= OnSessionsChanged;
+        foreach (var session in _observedSessions)
+            session.PropertyChanged -= OnSessionPropertyChanged;
+        _observedSessions.Clear();
+        Disconnect();
     }
 
     private void OnConnectionLost()
@@ -236,33 +290,29 @@ public partial class ConnectionViewModel: ViewModelBase
         ShowMessageDialogAsync?.Invoke(title, message);
     }
 
-    private async Task LoadModulesAsync(string ip, string port, string token)
+    private async Task LoadModulesAsync(string ip, string port, string token, CancellationToken ct)
     {
         try
         {
-            var schemas = await _apiClient.GetSchemaAsync(ip, port, token);
+            var schemas = await _apiClient.GetSchemaAsync(ip, port, token, ct);
+            ct.ThrowIfCancellationRequested();
             
             try 
             {
-                var wsSchemas = await _apiClient.GetWsSchemaAsync(ip, port, token);
+                var wsSchemas = await _apiClient.GetWsSchemaAsync(ip, port, token, ct);
+                ct.ThrowIfCancellationRequested();
                 IsRemoteControlSupported = wsSchemas.Any(x => x.ModuleName == "Remote Control");
                 IsClipboardSyncSupported = wsSchemas.Any(x => x.ModuleName == "Clipboard Sync");
                 IsAudioStreamSupported = wsSchemas.Any(x => x.ModuleName == "Remote Control");
                 IsFileExplorerSupported = wsSchemas.Any(x => x.ModuleName == "File Explorer");
             }
-            catch 
+            catch (Exception ex) when (!ct.IsCancellationRequested)
             {
-                IsRemoteControlSupported = false;
-                IsClipboardSyncSupported = false;
-                IsAudioStreamSupported = false;
-                IsFileExplorerSupported = false;
+                Console.Error.WriteLine($"[ConnectionViewModel] Could not load WebSocket capabilities: {ex.Message}");
             }
-            
-            _pollingService?.StopAll();
-            _pollingService?.Dispose();
-            _pollingService = new HttpPollingService(_apiClient, ip, port, token, OnConnectionLost);
 
-            Modules.Clear();
+            ct.ThrowIfCancellationRequested();
+            _pollingService = new HttpPollingService(_apiClient, ip, port, token, OnConnectionLost);
 
             foreach (var s in schemas)
             {
@@ -303,9 +353,14 @@ public partial class ConnectionViewModel: ViewModelBase
                 SelectedModule = Modules.First();
             }
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (Exception ex)
         {
-            // Log or handle schema fetch failure
+            if (!ct.IsCancellationRequested)
+            {
+                ClearModules();
+                Console.Error.WriteLine($"[ConnectionViewModel] Could not load modules: {ex.Message}");
+            }
         }
     }
 }

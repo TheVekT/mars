@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Linq;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
@@ -38,6 +39,28 @@ public abstract partial class HttpActionViewModel : ViewModelBase
 
     public virtual void Initialize()
     {
+    }
+
+    protected async Task InitializeReadAsync(Action<string, JsonElement?> onData, Action onError)
+    {
+        if (Schema.RefreshIntervalMs > 0)
+        {
+            PollingService.Subscribe(Schema.Endpoint, Schema.RefreshIntervalMs, IsActiveFunc, onData);
+            return;
+        }
+
+        var ct = PollingService.LifetimeToken;
+        string raw;
+        try
+        {
+            raw = await ApiClient.FetchTextAsync(Ip, Port, Token, Schema.Endpoint, ct);
+        }
+        catch
+        {
+            if (!ct.IsCancellationRequested) onError();
+            return;
+        }
+        if (!ct.IsCancellationRequested) onData(raw, HttpPollingService.ParsePayload(raw));
     }
 
     protected JsonElement? ExtractBoundValue(JsonElement? json, string key)
@@ -80,30 +103,8 @@ public partial class ScalarActionViewModel : HttpActionViewModel
     public ScalarActionViewModel(HttpActionSchema schema, HttpPollingService pollingService, IMarsApiClient apiClient, string ip, string port, string token, Func<bool> isActiveFunc) 
         : base(schema, pollingService, apiClient, ip, port, token, isActiveFunc) { }
 
-    public override void Initialize()
-    {
-        if (Schema.RefreshIntervalMs > 0)
-        {
-            PollingService.Subscribe(Schema.Endpoint, Schema.RefreshIntervalMs, IsActiveFunc, OnDataReceived);
-        }
-        else
-        {
-            Task.Run(async () =>
-            {
-                try
-                {
-                    var res = await ApiClient.FetchTextAsync(Ip, Port, Token, Schema.Endpoint);
-                    JsonElement? json = null;
-                    try { using var doc = JsonDocument.Parse(res); json = doc.RootElement.Clone(); } catch { }
-                    Avalonia.Threading.Dispatcher.UIThread.Post(() => OnDataReceived(res, json));
-                }
-                catch
-                {
-                    Avalonia.Threading.Dispatcher.UIThread.Post(() => { Value = LocalizationService.Instance["HttpModule.Error"]; IsError = true; });
-                }
-            });
-        }
-    }
+    public override void Initialize() =>
+        _ = InitializeReadAsync(OnDataReceived, () => { Value = LocalizationService.Instance["HttpModule.Error"]; IsError = true; });
 
     private void OnDataReceived(string rawText, JsonElement? json)
     {
@@ -136,30 +137,8 @@ public partial class MultilineActionViewModel : HttpActionViewModel
     public MultilineActionViewModel(HttpActionSchema schema, HttpPollingService pollingService, IMarsApiClient apiClient, string ip, string port, string token, Func<bool> isActiveFunc) 
         : base(schema, pollingService, apiClient, ip, port, token, isActiveFunc) { }
 
-    public override void Initialize()
-    {
-        if (Schema.RefreshIntervalMs > 0)
-        {
-            PollingService.Subscribe(Schema.Endpoint, Schema.RefreshIntervalMs, IsActiveFunc, OnDataReceived);
-        }
-        else
-        {
-            Task.Run(async () =>
-            {
-                try
-                {
-                    var res = await ApiClient.FetchTextAsync(Ip, Port, Token, Schema.Endpoint);
-                    JsonElement? json = null;
-                    try { using var doc = JsonDocument.Parse(res); json = doc.RootElement.Clone(); } catch { }
-                    Avalonia.Threading.Dispatcher.UIThread.Post(() => OnDataReceived(res, json));
-                }
-                catch
-                {
-                    Avalonia.Threading.Dispatcher.UIThread.Post(() => TextValue = LocalizationService.Instance["HttpModule.Error"]);
-                }
-            });
-        }
-    }
+    public override void Initialize() =>
+        _ = InitializeReadAsync(OnDataReceived, () => TextValue = LocalizationService.Instance["HttpModule.Error"]);
 
     private void OnDataReceived(string rawText, JsonElement? json)
     {
@@ -202,30 +181,8 @@ public partial class DatasetActionViewModel : HttpActionViewModel
     public DatasetActionViewModel(HttpActionSchema schema, HttpPollingService pollingService, IMarsApiClient apiClient, string ip, string port, string token, Func<bool> isActiveFunc) 
         : base(schema, pollingService, apiClient, ip, port, token, isActiveFunc) { }
 
-    public override void Initialize()
-    {
-        if (Schema.RefreshIntervalMs > 0)
-        {
-            PollingService.Subscribe(Schema.Endpoint, Schema.RefreshIntervalMs, IsActiveFunc, OnDataReceived);
-        }
-        else
-        {
-            Task.Run(async () =>
-            {
-                try
-                {
-                    var res = await ApiClient.FetchTextAsync(Ip, Port, Token, Schema.Endpoint);
-                    JsonElement? json = null;
-                    try { using var doc = JsonDocument.Parse(res); json = doc.RootElement.Clone(); } catch { }
-                    Avalonia.Threading.Dispatcher.UIThread.Post(() => OnDataReceived(res, json));
-                }
-                catch
-                {
-                    Avalonia.Threading.Dispatcher.UIThread.Post(() => { StatusMessage = LocalizationService.Instance["HttpModule.NetworkError"]; HasData = false; });
-                }
-            });
-        }
-    }
+    public override void Initialize() =>
+        _ = InitializeReadAsync(OnDataReceived, () => { StatusMessage = LocalizationService.Instance["HttpModule.NetworkError"]; HasData = false; });
 
     private void OnDataReceived(string rawText, JsonElement? json)
     {
@@ -236,7 +193,7 @@ public partial class DatasetActionViewModel : HttpActionViewModel
             return;
         }
 
-        var array = json.Value.EnumerateArray().ToList();
+        var array = json.Value.EnumerateArray().Where(item => item.ValueKind == JsonValueKind.Object).ToList();
         if (array.Count == 0)
         {
             StatusMessage = LocalizationService.Instance["HttpModule.NoData"];
@@ -316,16 +273,17 @@ public partial class BooleanActionViewModel : HttpActionViewModel
 
     partial void OnIsCheckedChanged(bool value)
     {
-        if (_isUpdatingFromServer) return;
-        Task.Run(async () =>
+        if (!_isUpdatingFromServer) _ = PostStateAsync(value);
+    }
+
+    private async Task PostStateAsync(bool value)
+    {
+        try
         {
-            try
-            {
-                var payload = JsonSerializer.Serialize(new { state = value });
-                await ApiClient.PostJsonAsync(Ip, Port, Token, Schema.Endpoint, payload);
-            }
-            catch { }
-        });
+            var payload = JsonSerializer.Serialize(new { state = value });
+            await ApiClient.PostJsonAsync(Ip, Port, Token, Schema.Endpoint, payload, PollingService.LifetimeToken);
+        }
+        catch { }
     }
 }
 
@@ -344,7 +302,7 @@ public partial class RangeActionViewModel : HttpActionViewModel
     private string _valueText = "-";
 
     private bool _isUpdatingFromServer;
-    private System.Threading.CancellationTokenSource? _debounceCts;
+    private CancellationTokenSource? _debounceCts;
 
     public RangeActionViewModel(HttpActionSchema schema, HttpPollingService pollingService, IMarsApiClient apiClient, string ip, string port, string token, Func<bool> isActiveFunc) 
         : base(schema, pollingService, apiClient, ip, port, token, isActiveFunc) 
@@ -389,21 +347,24 @@ public partial class RangeActionViewModel : HttpActionViewModel
         if (_isUpdatingFromServer) return;
 
         _debounceCts?.Cancel();
-        _debounceCts = new System.Threading.CancellationTokenSource();
-        var token = _debounceCts.Token;
+        _debounceCts = CancellationTokenSource.CreateLinkedTokenSource(PollingService.LifetimeToken);
+        _ = PostValueAsync(intVal, _debounceCts);
+    }
 
-        Task.Run(async () =>
+    private async Task PostValueAsync(int value, CancellationTokenSource debounce)
+    {
+        try
         {
-            try
-            {
-                await Task.Delay(150, token);
-                if (token.IsCancellationRequested) return;
-
-                var payload = JsonSerializer.Serialize(new { value = intVal });
-                await ApiClient.PostJsonAsync(Ip, Port, Token, Schema.Endpoint, payload);
-            }
-            catch { }
-        }, token);
+            await Task.Delay(150, debounce.Token);
+            var payload = JsonSerializer.Serialize(new { value });
+            await ApiClient.PostJsonAsync(Ip, Port, Token, Schema.Endpoint, payload, debounce.Token);
+        }
+        catch { }
+        finally
+        {
+            if (ReferenceEquals(_debounceCts, debounce)) _debounceCts = null;
+            debounce.Dispose();
+        }
     }
 }
 
@@ -426,7 +387,7 @@ public partial class ExecuteButtonActionViewModel : HttpActionViewModel
     {
         try
         {
-            await ApiClient.PostJsonAsync(Ip, Port, Token, Schema.Endpoint, "{}");
+            await ApiClient.PostJsonAsync(Ip, Port, Token, Schema.Endpoint, "{}", PollingService.LifetimeToken);
         }
         catch { }
     }
@@ -444,14 +405,12 @@ public partial class FormParameterViewModel : ObservableObject
     public string Label { get; set; } = string.Empty;
     public string Type { get; set; } = string.Empty;
     
-    // For Select
     [ObservableProperty]
     private ObservableCollection<FormOptionViewModel> _options = new();
     
     [ObservableProperty]
     private FormOptionViewModel? _selectedOption;
     
-    // For Input
     [ObservableProperty]
     private string _inputValue = string.Empty;
 
@@ -513,32 +472,7 @@ public partial class ExecuteFormActionViewModel : HttpActionViewModel
 
                                 vm.Options.Add(new FormOptionViewModel { Display = LocalizationService.Instance["HttpModule.Loading"] });
                                 
-                                Task.Run(async () =>
-                                {
-                                    try
-                                    {
-                                        var res = await ApiClient.FetchTextAsync(Ip, Port, Token, sourceEndpoint);
-                                        using var doc = JsonDocument.Parse(res);
-                                        var json = doc.RootElement.Clone();
-                                        Avalonia.Threading.Dispatcher.UIThread.Post(() =>
-                                        {
-                                            vm.Options.Clear();
-                                            if (json.ValueKind == JsonValueKind.Array)
-                                            {
-                                                foreach (var item in json.EnumerateArray())
-                                                {
-                                                    string optVal = item.TryGetProperty(valueKey, out var vk) ? vk.ToString() : "";
-                                                    string displayVal = item.TryGetProperty(displayKey, out var dk) ? dk.ToString() : "";
-                                                    vm.Options.Add(new FormOptionViewModel { Display = $"{displayVal} (ID: {optVal})", Value = optVal });
-                                                }
-                                            }
-                                        });
-                                    }
-                                    catch
-                                    {
-                                        Avalonia.Threading.Dispatcher.UIThread.Post(() => { vm.Options.Clear(); vm.Options.Add(new FormOptionViewModel { Display = LocalizationService.Instance["HttpModule.Error"] }); });
-                                    }
-                                });
+                                _ = LoadOptionsAsync(vm, sourceEndpoint, valueKey, displayKey);
                             }
 
                             FormParameters.Add(vm);
@@ -547,6 +481,33 @@ public partial class ExecuteFormActionViewModel : HttpActionViewModel
                 }
                 catch { }
             }
+        }
+    }
+
+    private async Task LoadOptionsAsync(FormParameterViewModel vm, string endpoint, string valueKey, string displayKey)
+    {
+        var ct = PollingService.LifetimeToken;
+        try
+        {
+            var raw = await ApiClient.FetchTextAsync(Ip, Port, Token, endpoint, ct);
+            ct.ThrowIfCancellationRequested();
+            using var document = JsonDocument.Parse(raw);
+            vm.Options.Clear();
+            if (document.RootElement.ValueKind != JsonValueKind.Array) return;
+
+            foreach (var item in document.RootElement.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object) continue;
+                string value = item.TryGetProperty(valueKey, out var vk) ? vk.ToString() : "";
+                string label = item.TryGetProperty(displayKey, out var dk) ? dk.ToString() : "";
+                vm.Options.Add(new FormOptionViewModel { Display = $"{label} (ID: {value})", Value = value });
+            }
+        }
+        catch
+        {
+            if (ct.IsCancellationRequested) return;
+            vm.Options.Clear();
+            vm.Options.Add(new FormOptionViewModel { Display = LocalizationService.Instance["HttpModule.Error"] });
         }
     }
 
@@ -567,7 +528,7 @@ public partial class ExecuteFormActionViewModel : HttpActionViewModel
             }
 
             var jsonPayload = JsonSerializer.Serialize(payload);
-            var res = await ApiClient.PostJsonAsync(Ip, Port, Token, Schema.Endpoint, jsonPayload);
+            var res = await ApiClient.PostJsonAsync(Ip, Port, Token, Schema.Endpoint, jsonPayload, PollingService.LifetimeToken);
             
             try 
             {

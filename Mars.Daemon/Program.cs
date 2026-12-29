@@ -9,7 +9,7 @@ if (Environment.UserInteractive)
         Console.OutputEncoding = Encoding.UTF8;
         Console.InputEncoding = Encoding.UTF8;
     } 
-    catch { /* ignored */ }
+    catch { }
 }
 if (!Environment.IsPrivilegedProcess)
 {
@@ -28,9 +28,12 @@ builder.Services.AddSingleton<ModulesService>();
 builder.Services.AddSingleton<NetworkService>();
 builder.Services.AddHostedService<IpcServerWorker>();
 
-
+#if !MARS_LINUX
 builder.Services.AddWindowsService(options => { options.ServiceName = "Mars Daemon Service"; });
+#endif
+#if !MARS_WINDOWS
 builder.Services.AddSystemd();
+#endif
 
 var host = builder.Build();
 host.Run();

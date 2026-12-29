@@ -1,23 +1,25 @@
-import os
-import sys
-import json
-import asyncio
 import argparse
+import ast
+import codecs
 import ctypes
-import platform
 import importlib
 import importlib.metadata
-import subprocess
-import ast
+import json
 import logging
-from contextlib import asynccontextmanager
+import os
+import platform
+import subprocess
+import sys
+import threading
+from contextlib import asynccontextmanager, contextmanager, redirect_stderr, redirect_stdout
+from pathlib import Path
 
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 if CURRENT_DIR not in sys.path:
     sys.path.insert(0, CURRENT_DIR)
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, Request, Depends
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from mars.core.http.security import verify_auth_token
 
@@ -25,84 +27,76 @@ from mars.core.http.registry import registry
 from mars.core.websocket.registry import ws_registry
 
 LOG_FILE = "server.log"
-
-def setup_logging():
-    """Configure logging to file and console with recursion protection."""
-    import io
-
-    if sys.platform == "win32":
-        safe_stdout = io.TextIOWrapper(sys.__stdout__.buffer, encoding='utf-8', errors='replace')
-        safe_stderr = io.TextIOWrapper(sys.__stderr__.buffer, encoding='utf-8', errors='replace')
-    else:
-        safe_stdout = sys.__stdout__
-        safe_stderr = sys.__stderr__
-
-    log_formatter = logging.Formatter('%(asctime)s [%(levelname)s] %(message)s', datefmt='%Y-%m-%d %H:%M:%S')
-
-    file_handler = logging.FileHandler(LOG_FILE, mode='w', encoding='utf-8')
-    file_handler.setFormatter(log_formatter)
-
-    console_handler = logging.StreamHandler(safe_stdout)
-    console_handler.setFormatter(log_formatter)
-
-    root_logger = logging.getLogger()
-    root_logger.setLevel(logging.INFO)
-    root_logger.addHandler(file_handler)
-    root_logger.addHandler(console_handler)
-
-    class StreamToLogger:
-        def __init__(self, logger, level, fallback_stream):
-            self.logger = logger
-            self.level = level
-            self.fallback_stream = fallback_stream
-            self._is_logging = False
-
-        def write(self, buf):
-            if self._is_logging:
-                try:
-                    self.fallback_stream.write(buf)
-                    self.fallback_stream.flush()
-                except Exception:
-                    pass
-                return
-
-            self._is_logging = True
-            try:
-                for line in buf.rstrip().splitlines():
-                    if not line.strip():
-                        continue
-                    self.logger.log(self.level, line.rstrip())
-            except Exception as e:
-                self.fallback_stream.write(f"Logger loop error: {e}\n")
-            finally:
-                self._is_logging = False
-
-        def flush(self):
-            pass
-
-    sys.stdout = StreamToLogger(logging.getLogger('STDOUT'), logging.INFO, safe_stdout)
-    sys.stderr = StreamToLogger(logging.getLogger('STDERR'), logging.ERROR, safe_stderr)
-
 logger = logging.getLogger("MARS")
 
-# Module-level reference so the /admin/shutdown endpoint can stop uvicorn cleanly.
-_uvicorn_server: "uvicorn.Server | None" = None
+
+class StreamToLogger:
+    def __init__(self, name, level, fallback_stream):
+        self.logger = logging.getLogger(name)
+        self.level = level
+        self.fallback_stream = fallback_stream
+        self._state = threading.local()
+
+    def write(self, text):
+        if getattr(self._state, "logging", False):
+            self.fallback_stream.write(text)
+            self.fallback_stream.flush()
+            return len(text)
+
+        self._state.logging = True
+        try:
+            for line in text.splitlines():
+                if line.strip():
+                    self.logger.log(self.level, line.rstrip())
+        finally:
+            self._state.logging = False
+        return len(text)
+
+    def flush(self):
+        self.fallback_stream.flush()
+
+
+def _console_stream(stream):
+    if sys.platform == "win32" and hasattr(stream, "buffer"):
+        # Keep UTF-8 output without taking ownership of the original stream's buffer.
+        return codecs.getwriter("utf-8")(stream.buffer, errors="replace")
+    return stream
+
+
+@contextmanager
+def setup_logging(*, schema_only=False):
+    """Scope the server's logging and reserve stdout for JSON in schema mode."""
+    stdout = _console_stream(sys.stdout)
+    stderr = _console_stream(sys.stderr)
+    formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+    handlers = [logging.StreamHandler(stderr if schema_only else stdout)]
+    if not schema_only:
+        handlers.append(logging.FileHandler(LOG_FILE, mode="w", encoding="utf-8"))
+
+    root = logging.getLogger()
+    previous_level = root.level
+    try:
+        root.setLevel(logging.INFO)
+        for handler in handlers:
+            handler.setFormatter(formatter)
+            root.addHandler(handler)
+        with redirect_stdout(StreamToLogger("STDOUT", logging.INFO, stderr if schema_only else stdout)):
+            with redirect_stderr(StreamToLogger("STDERR", logging.ERROR, stderr)):
+                yield
+    finally:
+        for handler in handlers:
+            root.removeHandler(handler)
+            handler.close()
+        root.setLevel(previous_level)
+
 
 @asynccontextmanager
 async def lifespan(app):
-    logger.info("MARS server started successfully.")
-    yield
-    logger.info("MARS server is shutting down. Goodbye!")
-
-app = FastAPI(title="MARS Server API", version="1.0.0", lifespan=lifespan)
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+    logger.info("MARS application startup complete.")
+    try:
+        yield
+    finally:
+        logger.info("MARS server is shutting down.")
 
 def is_admin() -> bool:
     """Return True when the current process has administrator privileges."""
@@ -122,16 +116,19 @@ def elevate_privileges():
     logger.warning("Insufficient privileges. Requesting elevation...")
     
     if platform.system() == "Windows":
-        script = os.path.abspath(sys.argv[0])
-        params = ' '.join([f'"{arg}"' for arg in sys.argv[1:]])
-        ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, f'"{script}" {params}', None, 1)
+        params = subprocess.list2cmdline([os.path.abspath(sys.argv[0]), *sys.argv[1:]])
+        shell_execute = ctypes.windll.shell32.ShellExecuteW
+        shell_execute.restype = ctypes.c_ssize_t
+        result = shell_execute(None, "runas", sys.executable, params, None, 1)
+        if result <= 32:
+            raise OSError(f"Unable to restart MARS with administrator privileges (ShellExecuteW error {result}).")
         sys.exit(0)
     else:
         logger.info("Please enter the sudo password in the terminal.")
         args = ['sudo', sys.executable] + sys.argv
         os.execlpe('sudo', *args, os.environ)
 
-def install_module_dependencies(module_dir: str, module_name: str):
+def install_module_dependencies(module_dir: Path):
     """Install dependencies declared anywhere inside a module package."""
     requirements = set()
     for root, _, files in os.walk(module_dir):
@@ -162,79 +159,59 @@ def install_module_dependencies(module_dir: str, module_name: str):
         except importlib.metadata.PackageNotFoundError:
             logger.info(f"Installing missing library '{req}'...")
         try:
-            subprocess.check_call([sys.executable, "-m", "pip", "install", req, "--quiet"])
+            subprocess.check_call([sys.executable, "-m", "pip", "install", req, "--quiet"], stdout=subprocess.DEVNULL)
             logger.info(f"Library '{req}' installed successfully.")
         except Exception as e:
             logger.error(f"Failed to install '{req}': {e}")
 
 def load_modules(disabled_modules: list):
-    """Discover and import all enabled modules from the modules directory."""
-    modules_dir = "modules"
-    if not os.path.exists(modules_dir):
-        os.makedirs(modules_dir)
+    """Discover and import all enabled modules alongside the server script."""
+    modules_dir = Path(CURRENT_DIR) / "modules"
+    if not modules_dir.exists():
         return
-    
-    for item in os.listdir(modules_dir):
-        module_path = os.path.join(modules_dir, item)
-        
-        if os.path.isdir(module_path) and not item.startswith("__"):
-            
-            if item in disabled_modules:
-                logger.info(f"Skipping disabled module: {item}")
-                continue
+    for module_path in sorted(modules_dir.iterdir()):
+        item = module_path.name
+        if not module_path.is_dir() or item.startswith("__"):
+            continue
+        if item in disabled_modules:
+            logger.info("Skipping disabled module: %s", item)
+            continue
+        if not (module_path / "__init__.py").is_file():
+            logger.warning("Skipping %s: missing __init__.py", item)
+            continue
 
-            init_file = os.path.join(module_path, "__init__.py")
-            
-            if not os.path.exists(init_file):
-                logger.warning(f"Skipping {item}: missing __init__.py")
-                continue
+        try:
+            manifest = json.loads((module_path / "manifest.json").read_text(encoding="utf-8"))
+            if not isinstance(manifest, dict):
+                raise ValueError("expected a JSON object")
+            logger.info("Found module: %s v%s", manifest.get("name", item), manifest.get("version", "1.0"))
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError) as error:
+            logger.warning("Unable to read manifest for %s: %s", item, error)
 
-            manifest_file = os.path.join(module_path, "manifest.json")
-            if os.path.exists(manifest_file):
-                try:
-                    with open(manifest_file, "r", encoding="utf-8") as f:
-                        manifest = json.load(f)
-                        logger.info(f"Found module: {manifest.get('name', item)} v{manifest.get('version', '1.0')}")
-                except json.JSONDecodeError:
-                    logger.warning(f"Invalid manifest.json format in {item}")
+        module_name = f"modules.{item}"
+        try:
+            install_module_dependencies(module_path)
+            importlib.import_module(module_name)
+            logger.info("Module loaded successfully: %s", module_name)
+        except Exception:
+            logger.exception("Failed to load module %s", module_name)
 
-            module_name = f"{modules_dir}.{item}"
-            
-            install_module_dependencies(module_path, module_name)
-            
-            try:
-                importlib.import_module(module_name)
-                logger.info(f"Module loaded successfully: {module_name}")
-            except Exception as e:
-                logger.error(f"Failed to load module {module_name}: {e}")
-
-def main():
-    """Run the server CLI entry point."""
-    parser = argparse.ArgumentParser(description="MARS Server Daemon")
-    parser.add_argument("--host", type=str, default="0.0.0.0", help="IP address to bind the server")
-    parser.add_argument("--port", type=int, default=8000, help="Port to bind the server")
-    parser.add_argument("--dump-schema", action="store_true", help="Print JSON schema of all modules to stdout and exit")
-    parser.add_argument("--disabled-modules", nargs="*", default=[], help="List of modules to disable")
-    parser.add_argument("--password", type=str, default="", help="Password (API Key) for client connection")
-
-    parser.add_argument("--pid-file", type=str, default="server.pid", help="Path to save the PID file")
-    args = parser.parse_args()
-
-    setup_logging()
-    
-    app.state.auth_token = args.password
-    elevate_privileges()
-
-    load_modules(args.disabled_modules)
-
-    if args.dump_schema:
-        schema = registry.generate_schema()
-        sys.__stdout__.write(json.dumps(schema, ensure_ascii=False) + "\n")
-        sys.exit(0)
-
+def create_app(auth_token: str = "") -> FastAPI:
+    app = FastAPI(title="MARS Server API", version="1.0.0", lifespan=lifespan)
+    app.state.auth_token = auth_token
+    app.state.uvicorn_server = None
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
     app.include_router(registry.router, prefix="/api/v1")
     app.include_router(ws_registry.router, prefix="/ws/v1")
-    
+
     @app.get("/api/v1/auth", tags=["Core System"], dependencies=[Depends(verify_auth_token)])
     async def authenticate():
         """Validate the X-MARS-Auth header."""
@@ -251,37 +228,68 @@ def main():
         return {"status": "success", "schema": ws_registry.generate_schema()}
 
     @app.post("/admin/shutdown", include_in_schema=False)
-    async def admin_shutdown(request: Request):
+    async def admin_shutdown(request: Request, background_tasks: BackgroundTasks):
         """Gracefully stop the server. Accepts requests from localhost only."""
         client_host = request.client.host if request.client else ""
         if client_host not in ("127.0.0.1", "::1", "localhost"):
             raise HTTPException(status_code=403, detail="Forbidden")
 
         logger.info("[Admin] Shutdown request received from localhost.")
+        running_server = request.app.state.uvicorn_server
+        if running_server is not None:
+            async def stop_server():
+                running_server.should_exit = True
 
-        async def _do_shutdown():
-            await asyncio.sleep(0.1)  # let the HTTP response reach the client first
-            if _uvicorn_server:
-                _uvicorn_server.should_exit = True
-
-        asyncio.create_task(_do_shutdown())
+            background_tasks.add_task(stop_server)
         return {"status": "shutting_down"}
 
-    logger.info(f"MARS server is ready on {args.host}:{args.port}")
-    if args.disabled_modules:
-        logger.info(f"Disabled modules: {', '.join(args.disabled_modules)}")
+    return app
 
-    with open(args.pid_file, "w") as f:
-        f.write(str(os.getpid()))
 
-    global _uvicorn_server
-    try:
+app = create_app()
+
+
+def main():
+    """Run the server CLI entry point."""
+    parser = argparse.ArgumentParser(description="MARS Server Daemon")
+    parser.add_argument("--host", type=str, default="0.0.0.0", help="IP address to bind the server")
+    parser.add_argument("--port", type=int, default=8000, help="Port to bind the server")
+    parser.add_argument("--dump-schema", action="store_true", help="Print JSON schema of all modules to stdout and exit")
+    parser.add_argument("--disabled-modules", nargs="*", default=[], help="List of modules to disable")
+    parser.add_argument("--password", type=str, default="", help="Password (API Key) for client connection")
+    parser.add_argument("--pid-file", type=str, default="server.pid", help="Path to save the PID file")
+    args = parser.parse_args()
+
+    stdout = sys.stdout
+    with setup_logging(schema_only=args.dump_schema):
+        if not args.dump_schema:
+            elevate_privileges()
+        load_modules(args.disabled_modules)
+
+        if args.dump_schema:
+            print(json.dumps(registry.generate_schema()), file=stdout, flush=True)
+            return
+
+        global app
+        app = create_app(auth_token=args.password)
         config = uvicorn.Config(app, host=args.host, port=args.port, log_config=None, ws_ping_interval=None, ws_ping_timeout=None)
-        _uvicorn_server = uvicorn.Server(config)
-        _uvicorn_server.run()
-    finally:
-        if os.path.exists(args.pid_file):
-            os.remove(args.pid_file)
+        running_server = uvicorn.Server(config)
+        logger.info("Starting MARS server on %s:%s", args.host, args.port)
+        if args.disabled_modules:
+            logger.info("Disabled modules: %s", ", ".join(args.disabled_modules))
+
+        pid_path = Path(args.pid_file)
+        pid_path.write_text(str(os.getpid()), encoding="ascii")
+        app.state.uvicorn_server = running_server
+        try:
+            running_server.run()
+        finally:
+            app.state.uvicorn_server = None
+            try:
+                pid_path.unlink(missing_ok=True)
+            except OSError:
+                logger.exception("Unable to remove PID file %s", pid_path)
+
 
 if __name__ == "__main__":
     main()

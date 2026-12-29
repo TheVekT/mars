@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Net.WebSockets;
-using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -12,44 +11,68 @@ namespace Mars.UI.Services;
 
 public class RemoteFileSystemService : IDisposable
 {
-    private ClientWebSocket? _ws;
-    private CancellationTokenSource? _cts;
-    
-    private TaskCompletionSource<JsonDocument>? _pendingResponse;
-    private TaskCompletionSource<bool>? _readyForBytes;
-    private TaskCompletionSource<bool>? _uploadDone;
-    
-    // Download state
-    private string? _downloadName;
-    private bool _downloadIsZip;
-    private long _downloadTotalSize;
-    private MemoryStream? _downloadBuffer;
-    private TaskCompletionSource<byte[]>? _downloadComplete;
-    
-    public bool IsConnected => _ws?.State == WebSocketState.Open;
-    
-    public event Action<string>? OnError;
+    private sealed class Connection
+    {
+        public ClientWebSocket Socket { get; } = new();
+        public CancellationTokenSource Lifetime { get; } = new();
+        public PendingRequest? Pending { get; set; }
+    }
+
+    private sealed class PendingRequest(string action) : IDisposable
+    {
+        public string Action { get; } = action;
+        public TaskCompletionSource<JsonElement> Response { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<bool> Ready { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public MemoryStream? Download { get; set; }
+        public string? DownloadName { get; set; }
+        public bool DownloadIsZip { get; set; }
+
+        public void Dispose() => Download?.Dispose();
+    }
+
+    private Connection? _connection;
+    private Uri? _uri;
+    private readonly SemaphoreSlim _requestLock = new(1, 1);
+
+    public bool IsConnected => _connection?.Socket.State == WebSocketState.Open;
 
     public async Task ConnectAsync(string ip, string port, string token)
     {
         Disconnect();
-        _cts = new CancellationTokenSource();
-        _ws = new ClientWebSocket();
-        
-        string query = string.IsNullOrEmpty(token) ? "" : $"?token={token}";
-        var uri = new Uri($"ws://{ip}:{port}/ws/v1/explorer/stream{query}");
-        await _ws.ConnectAsync(uri, _cts.Token);
-        _ = Task.Run(() => ReceiveLoop(_cts.Token));
+        var query = string.IsNullOrEmpty(token) ? "" : $"?token={Uri.EscapeDataString(token)}";
+        _uri = new Uri($"ws://{ip}:{port}/ws/v1/explorer/stream{query}");
+        await OpenConnectionAsync(CancellationToken.None);
+    }
+
+    private async Task<Connection> OpenConnectionAsync(CancellationToken ct)
+    {
+        var uri = _uri ?? throw new InvalidOperationException("Not connected");
+        var connection = new Connection();
+        _connection = connection;
+        var lifetime = connection.Lifetime.Token;
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, lifetime);
+        try
+        {
+            await connection.Socket.ConnectAsync(uri, linked.Token);
+            linked.Token.ThrowIfCancellationRequested();
+            _ = ReceiveLoopAsync(connection, lifetime);
+            return connection;
+        }
+        catch
+        {
+            CloseConnection(connection);
+            throw;
+        }
     }
 
     public async Task<(string resolvedPath, List<FileItemInfo> items)> ListDirectoryAsync(string? path, bool showHidden = false)
     {
-        using var response = await SendAndWaitAsync("list_dir", new { path, show_hidden = showHidden });
+        var response = await SendAndWaitAsync("list_dir", new { path, show_hidden = showHidden });
         var items = new List<FileItemInfo>();
         
-        string resolvedPath = response.RootElement.TryGetProperty("path", out var p) ? p.GetString() ?? "" : "";
+        string resolvedPath = response.TryGetProperty("path", out var p) ? p.GetString() ?? "" : "";
         
-        if (response.RootElement.TryGetProperty("items", out var arr))
+        if (response.TryGetProperty("items", out var arr))
         {
             foreach (var item in arr.EnumerateArray())
             {
@@ -70,248 +93,240 @@ public class RemoteFileSystemService : IDisposable
 
     public async Task DeleteAsync(List<string> paths)
     {
-        using var _ = await SendAndWaitAsync("delete", new { paths });
+        await SendAndWaitAsync("delete", new { paths });
     }
 
     public async Task RenameAsync(string path, string newName)
     {
-        using var _ = await SendAndWaitAsync("rename", new { path, new_name = newName });
+        await SendAndWaitAsync("rename", new { path, new_name = newName });
     }
 
     public async Task CreateDirectoryAsync(string path)
     {
-        using var _ = await SendAndWaitAsync("create_dir", new { path });
+        await SendAndWaitAsync("create_dir", new { path });
     }
 
     public async Task TransferLocalAsync(List<string> sources, string destFolder, string mode, bool overwrite = false)
     {
-        using var _ = await SendAndWaitAsync("transfer_local", new { sources, dest_folder = destFolder, mode, overwrite });
+        await SendAndWaitAsync("transfer_local", new { sources, dest_folder = destFolder, mode, overwrite });
     }
 
     public async Task UploadAsync(string localPath, string remoteDest, bool overwrite, IProgress<double>? progress, CancellationToken ct)
     {
-        if (_ws == null || _ws.State != WebSocketState.Open) 
-            throw new InvalidOperationException("Not connected");
-        
-        string name = System.IO.Path.GetFileName(localPath);
+        string name = Path.GetFileName(localPath);
         bool isDir = Directory.Exists(localPath);
-        
-        // Read/zip on background thread to avoid UI freeze
         progress?.Report(0);
-        byte[] data = await Task.Run(() =>
+        byte[] data;
+        if (isDir)
         {
-            if (isDir)
+            data = await Task.Run(() =>
             {
                 using var mem = new MemoryStream();
                 using (var zip = new ZipArchive(mem, ZipArchiveMode.Create, true))
-                {
-                    AddDirectoryToZip(zip, localPath, "");
-                }
+                    AddDirectoryToZip(zip, localPath, "", ct);
                 return mem.ToArray();
-            }
-            return File.ReadAllBytes(localPath);
-        }, ct);
-
-        // Send upload request
-        _readyForBytes = new TaskCompletionSource<bool>();
-        _uploadDone = new TaskCompletionSource<bool>();
-        
-        SendAction("upload_request", new { 
-            dest_folder = remoteDest, 
-            name, 
-            is_zip = isDir, 
-            overwrite,
-            total_size = data.Length
-        });
-        
-        // Wait for server ready
-        var readyTask = _readyForBytes.Task;
-        if (await Task.WhenAny(readyTask, Task.Delay(15000, ct)) != readyTask)
-            throw new TimeoutException("Server did not respond to upload request");
-        
-        // Send binary data in chunks (server accumulates until total_size)
-        int chunkSize = 64 * 1024; // 64KB
-        int sent = 0;
-        while (sent < data.Length)
-        {
-            ct.ThrowIfCancellationRequested();
-            int size = Math.Min(chunkSize, data.Length - sent);
-            await _ws.SendAsync(new ArraySegment<byte>(data, sent, size), WebSocketMessageType.Binary, true, ct);
-            sent += size;
-            progress?.Report((double)sent / data.Length * 100);
+            }, ct);
         }
-        
-        // Wait for upload confirmation
-        var doneTask = _uploadDone.Task;
-        if (await Task.WhenAny(doneTask, Task.Delay(30000, ct)) != doneTask)
-            throw new TimeoutException("Upload confirmation timeout");
+        else
+        {
+            data = await File.ReadAllBytesAsync(localPath, ct);
+        }
+
+        await WithRequestAsync("upload_request", ct, async (socket, pending, requestToken) =>
+        {
+            await SendActionAsync(socket, pending.Action, new
+            {
+                dest_folder = remoteDest,
+                name,
+                is_zip = isDir,
+                overwrite,
+                total_size = data.Length
+            }, requestToken);
+
+            var firstReply = await Task.WhenAny((Task)pending.Ready.Task, pending.Response.Task)
+                .WaitAsync(TimeSpan.FromSeconds(15), requestToken);
+            await firstReply;
+
+            const int chunkSize = 64 * 1024;
+            int sent = 0;
+            while (sent < data.Length)
+            {
+                if (pending.Response.Task.IsCompleted) await pending.Response.Task;
+                int size = Math.Min(chunkSize, data.Length - sent);
+                await socket.SendAsync(new ArraySegment<byte>(data, sent, size), WebSocketMessageType.Binary, true, requestToken);
+                sent += size;
+                progress?.Report((double)sent / data.Length * 100);
+            }
+            return await pending.Response.Task.WaitAsync(TimeSpan.FromSeconds(30), requestToken);
+        });
     }
 
     public async Task DownloadAsync(string remotePath, string localDest, IProgress<double>? progress, CancellationToken ct)
     {
-        if (_ws == null || _ws.State != WebSocketState.Open) 
-            throw new InvalidOperationException("Not connected");
-        
-        _downloadBuffer = new MemoryStream();
-        _downloadComplete = new TaskCompletionSource<byte[]>();
-        
-        SendAction("download_request", new { path = remotePath });
-        
-        // Wait for download completion
-        var result = await _downloadComplete.Task;
-        ct.ThrowIfCancellationRequested();
-        
-        if (_downloadIsZip)
+        var download = await WithRequestAsync("download_request", ct, async (socket, pending, requestToken) =>
         {
-            // Extract zip to local destination  
-            string extractDir = localDest;
-            if (File.Exists(extractDir)) extractDir = System.IO.Path.GetDirectoryName(extractDir)!;
-            
-            using var mem = new MemoryStream(result);
-            using var zip = new ZipArchive(mem, ZipArchiveMode.Read);
-            zip.ExtractToDirectory(extractDir, true);
+            await SendActionAsync(socket, pending.Action, new { path = remotePath }, requestToken);
+            await pending.Response.Task.WaitAsync(requestToken);
+            return (Data: pending.Download?.ToArray() ?? Array.Empty<byte>(), pending.DownloadIsZip, pending.DownloadName);
+        });
+        ct.ThrowIfCancellationRequested();
+
+        if (download.DownloadIsZip)
+        {
+            var extractDir = File.Exists(localDest) ? Path.GetDirectoryName(localDest)! : localDest;
+            await Task.Run(() =>
+            {
+                ct.ThrowIfCancellationRequested();
+                using var mem = new MemoryStream(download.Data);
+                using var zip = new ZipArchive(mem, ZipArchiveMode.Read);
+                zip.ExtractToDirectory(extractDir, true);
+            }, ct);
         }
         else
         {
-            string targetPath = System.IO.Path.Combine(localDest, _downloadName ?? "download");
-            await File.WriteAllBytesAsync(targetPath, result, ct);
+            string targetPath = Path.Combine(localDest, download.DownloadName ?? "download");
+            await File.WriteAllBytesAsync(targetPath, download.Data, ct);
         }
-        
+
         progress?.Report(100);
     }
 
     public void Disconnect()
     {
-        _cts?.Cancel();
-        _pendingResponse?.TrySetCanceled();
-        _readyForBytes?.TrySetCanceled();
-        _uploadDone?.TrySetCanceled();
-        _downloadComplete?.TrySetCanceled();
-        
-        if (_ws != null)
+        _uri = null;
+        if (_connection is { } connection) CloseConnection(connection);
+    }
+
+    private void CloseConnection(Connection connection)
+    {
+        if (!ReferenceEquals(_connection, connection)) return;
+        _connection = null;
+        connection.Lifetime.Cancel();
+        connection.Socket.Dispose();
+        connection.Lifetime.Dispose();
+    }
+
+    private static Task SendActionAsync(ClientWebSocket socket, string action, object payload, CancellationToken ct)
+    {
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(new { action, payload });
+        return socket.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, ct);
+    }
+
+    private Task<JsonElement> SendAndWaitAsync(string action, object payload) =>
+        WithRequestAsync(action, CancellationToken.None, async (socket, pending, ct) =>
         {
-            if (_ws.State == WebSocketState.Open)
-                _ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "Closing", CancellationToken.None);
-            _ws.Dispose();
-            _ws = null;
+            await SendActionAsync(socket, action, payload, ct);
+            return await pending.Response.Task.WaitAsync(TimeSpan.FromSeconds(15), ct);
+        });
+
+    private async Task<TResult> WithRequestAsync<TResult>(string action, CancellationToken ct,
+        Func<ClientWebSocket, PendingRequest, CancellationToken, Task<TResult>> request)
+    {
+        await _requestLock.WaitAsync(ct);
+        try
+        {
+            var connection = IsConnected ? _connection! : await OpenConnectionAsync(ct);
+            using var pending = new PendingRequest(action);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, connection.Lifetime.Token);
+            connection.Pending = pending;
+            try
+            {
+                return await request(connection.Socket, pending, linked.Token);
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or TimeoutException or WebSocketException)
+            {
+                // Replies have no IDs. A late reply must not be consumed by the next request.
+                CloseConnection(connection);
+                throw;
+            }
+            finally
+            {
+                connection.Pending = null;
+            }
+        }
+        finally
+        {
+            _requestLock.Release();
         }
     }
 
-    private void SendAction(string action, object payload)
-    {
-        if (_ws?.State != WebSocketState.Open) return;
-        string json = JsonSerializer.Serialize(new { action, payload });
-        var bytes = Encoding.UTF8.GetBytes(json);
-        _ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, CancellationToken.None);
-    }
-
-    private async Task<JsonDocument> SendAndWaitAsync(string action, object payload, int timeoutMs = 15000)
-    {
-        _pendingResponse = new TaskCompletionSource<JsonDocument>();
-        SendAction(action, payload);
-        
-        var task = _pendingResponse.Task;
-        if (await Task.WhenAny(task, Task.Delay(timeoutMs)) != task)
-            throw new TimeoutException($"Server did not respond to {action}");
-        
-        return await task;
-    }
-
-    private async Task ReceiveLoop(CancellationToken ct)
+    private async Task ReceiveLoopAsync(Connection connection, CancellationToken ct)
     {
         var buffer = new byte[128 * 1024];
+        using var text = new MemoryStream();
         try
         {
-            while (_ws?.State == WebSocketState.Open && !ct.IsCancellationRequested)
+            while (!ct.IsCancellationRequested)
             {
-                var result = await _ws.ReceiveAsync(new ArraySegment<byte>(buffer), ct);
-                
+                var result = await connection.Socket.ReceiveAsync(new ArraySegment<byte>(buffer), ct);
                 if (result.MessageType == WebSocketMessageType.Close) break;
-                
+
                 if (result.MessageType == WebSocketMessageType.Text)
                 {
-                    string json = Encoding.UTF8.GetString(buffer, 0, result.Count);
-                    HandleTextMessage(json);
+                    text.Write(buffer, 0, result.Count);
+                    if (result.EndOfMessage)
+                    {
+                        using var doc = JsonDocument.Parse(text.GetBuffer().AsMemory(0, checked((int)text.Length)));
+                        HandleReply(connection.Pending, doc.RootElement);
+                        text.SetLength(0);
+                    }
                 }
-                else if (result.MessageType == WebSocketMessageType.Binary)
+                else
                 {
-                    _downloadBuffer?.Write(buffer, 0, result.Count);
+                    connection.Pending?.Download?.Write(buffer, 0, result.Count);
                 }
             }
         }
-        catch (OperationCanceledException) { }
-        catch (Exception) { }
-    }
-
-    private void HandleTextMessage(string json)
-    {
-        try
-        {
-            var doc = JsonDocument.Parse(json);
-            var root = doc.RootElement;
-            string status = root.GetProperty("status").GetString() ?? "";
-
-            if (status == "error")
-            {
-                string msg = root.TryGetProperty("message", out var m) ? m.GetString() ?? "Error" : "Error";
-                OnError?.Invoke(msg);
-                _pendingResponse?.TrySetException(new Exception(msg));
-                return;
-            }
-
-            if (status == "exists")
-            {
-                string msg = root.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "";
-                _pendingResponse?.TrySetException(new FileExistsException(msg));
-                _uploadDone?.TrySetException(new FileExistsException(msg));
-                return;
-            }
-
-            if (status == "ready_for_bytes")
-            {
-                _readyForBytes?.TrySetResult(true);
-                return;
-            }
-
-            if (status == "incoming_binary")
-            {
-                _downloadName = root.TryGetProperty("name", out var nm) ? nm.GetString() : null;
-                _downloadIsZip = root.TryGetProperty("is_zip", out var iz) && GetBool(iz);
-                _downloadTotalSize = root.TryGetProperty("total_size", out var ts) ? ts.GetInt64() : 0;
-                _downloadBuffer = new MemoryStream();
-                return;
-            }
-
-            if (status == "ok")
-            {
-                string action = root.TryGetProperty("action", out var a) ? a.GetString() ?? "" : "";
-                
-                if (action == "upload_success")
-                {
-                    _uploadDone?.TrySetResult(true);
-                    return;
-                }
-                
-                if (action == "download_complete")
-                {
-                    _downloadComplete?.TrySetResult(_downloadBuffer?.ToArray() ?? Array.Empty<byte>());
-                    _downloadBuffer = null;
-                    return;
-                }
-                
-                _pendingResponse?.TrySetResult(doc);
-            }
-        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (Exception ex)
         {
-            OnError?.Invoke($"Parse error: {ex.Message}");
+            connection.Pending?.Response.TrySetException(ex);
+        }
+        finally
+        {
+            if (!ct.IsCancellationRequested)
+                connection.Pending?.Response.TrySetException(new IOException("The remote file connection closed."));
+            CloseConnection(connection);
         }
     }
 
-    private void AddDirectoryToZip(ZipArchive zip, string sourceDir, string entryPrefix)
+    private static void HandleReply(PendingRequest? pending, JsonElement root)
+    {
+        if (pending == null) return;
+        var status = root.GetProperty("status").GetString();
+        switch (status)
+        {
+            case "error":
+                var message = root.TryGetProperty("message", out var error) ? error.GetString() : null;
+                pending.Response.TrySetException(new InvalidOperationException(message ?? "Remote file request failed."));
+                break;
+            case "exists":
+                var name = root.TryGetProperty("name", out var value) ? value.GetString() : null;
+                pending.Response.TrySetException(new FileExistsException(name ?? ""));
+                break;
+            case "ready_for_bytes" when pending.Action == "upload_request":
+                pending.Ready.TrySetResult(true);
+                break;
+            case "incoming_binary" when pending.Action == "download_request":
+                pending.DownloadName = root.TryGetProperty("name", out var fileName) ? fileName.GetString() : null;
+                pending.DownloadIsZip = root.TryGetProperty("is_zip", out var isZip) && GetBool(isZip);
+                pending.Download?.Dispose();
+                pending.Download = new MemoryStream();
+                break;
+            case "ok":
+                var action = root.TryGetProperty("action", out var replyAction) ? replyAction.GetString() : null;
+                if ((pending.Action != "upload_request" || action == "upload_success") &&
+                    (pending.Action != "download_request" || action == "download_complete"))
+                    pending.Response.TrySetResult(root.Clone());
+                break;
+        }
+    }
+
+    private void AddDirectoryToZip(ZipArchive zip, string sourceDir, string entryPrefix, CancellationToken ct)
     {
         foreach (var file in Directory.GetFiles(sourceDir))
         {
+            ct.ThrowIfCancellationRequested();
             string entryName = string.IsNullOrEmpty(entryPrefix) 
                 ? System.IO.Path.GetFileName(file) 
                 : $"{entryPrefix}/{System.IO.Path.GetFileName(file)}";
@@ -319,15 +334,16 @@ public class RemoteFileSystemService : IDisposable
         }
         foreach (var dir in Directory.GetDirectories(sourceDir))
         {
+            ct.ThrowIfCancellationRequested();
             string dirName = System.IO.Path.GetFileName(dir);
             string prefix = string.IsNullOrEmpty(entryPrefix) ? dirName : $"{entryPrefix}/{dirName}";
-            AddDirectoryToZip(zip, dir, prefix);
+            AddDirectoryToZip(zip, dir, prefix, ct);
         }
     }
 
     public void Dispose() => Disconnect();
 
-    private bool GetBool(JsonElement el)
+    private static bool GetBool(JsonElement el)
     {
         if (el.ValueKind == JsonValueKind.True) return true;
         if (el.ValueKind == JsonValueKind.False) return false;

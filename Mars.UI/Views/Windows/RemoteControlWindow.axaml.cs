@@ -17,6 +17,8 @@ namespace Mars.UI.Views.Windows;
 public partial class RemoteControlWindow : Window
 {
     private IRemoteControlService? _remoteService;
+    private IServiceScope? _scope;
+    private ConnectionViewModel? _subscribedViewModel;
     private WriteableBitmap? _bitmap;
     private int _videoWidth, _videoHeight;
     private int _renderPending;
@@ -41,18 +43,18 @@ public partial class RemoteControlWindow : Window
         InputOverlay.PointerWheelChanged += InputOverlay_PointerWheelChanged;
     }
 
-    // ===================================================================
     // Lifecycle
-    // ===================================================================
 
     private async void RemoteControlWindow_Opened(object? sender, EventArgs e)
     {
-        _remoteService = App.Services.GetRequiredService<IRemoteControlService>();
-        _remoteService.OnVideoFrame += OnVideoFrame;
+        _scope = App.Services.CreateScope();
+        var service = _remoteService = _scope.ServiceProvider.GetRequiredService<IRemoteControlService>();
+        service.OnVideoFrame += OnVideoFrame;
         InstallKeyboardHook();
 
         if (DataContext is ConnectionViewModel vm)
         {
+            _subscribedViewModel = vm;
             vm.PropertyChanged += ViewModel_PropertyChanged;
             string ip = string.IsNullOrWhiteSpace(vm.ActiveIpAddress) ? "localhost" : vm.ActiveIpAddress;
             string port = string.IsNullOrWhiteSpace(vm.ActivePort) ? "8000" : vm.ActivePort;
@@ -60,33 +62,38 @@ public partial class RemoteControlWindow : Window
 
             try
             {
-                await _remoteService.ConnectAsync(ip, port, token);
+                await service.ConnectAsync(ip, port, token);
+                if (!ReferenceEquals(_remoteService, service)) return;
                 StatusTextBlock.IsVisible = false;
-                _remoteService.SetAudioStream(vm.IsAudioEnabled);
-                _remoteService.ToggleCursor(vm.ShowCursor);
-                _remoteService.SetQuality(vm.SelectedQuality);
-                _remoteService.SetClipboardSync(vm.IsClipboardSyncEnabled);
+                service.SetAudioStream(vm.IsAudioEnabled);
+                service.ToggleCursor(vm.ShowCursor);
+                service.SetQuality(vm.SelectedQuality);
+                service.SetClipboardSync(vm.IsClipboardSyncEnabled);
             }
             catch (Exception ex)
             {
-                StatusTextBlock.Text = "Connection Failed: " + ex.Message;
+                if (ReferenceEquals(_remoteService, service))
+                    StatusTextBlock.Text = "Connection failed: " + ex.Message;
             }
         }
     }
 
     private void RemoteControlWindow_Closed(object? sender, EventArgs e)
     {
-        UninstallKeyboardHook();
-        if (DataContext is ConnectionViewModel vm)
+        _keyboardHook?.Dispose();
+        _keyboardHook = null;
+        if (_subscribedViewModel is { } vm)
         {
-            vm.IsRemoteControlWindowOpen = false;
             vm.PropertyChanged -= ViewModel_PropertyChanged;
+            vm.IsRemoteControlWindowOpen = false;
+            _subscribedViewModel = null;
         }
-        if (_remoteService != null)
-        {
-            _remoteService.OnVideoFrame -= OnVideoFrame;
-            _remoteService.Dispose();
-        }
+        if (_remoteService is { } service) service.OnVideoFrame -= OnVideoFrame;
+        _remoteService = null;
+        _scope?.Dispose();
+        _scope = null;
+        VideoImage.Source = null;
+        _bitmap?.Dispose();
         _bitmap = null;
     }
 
@@ -126,9 +133,7 @@ public partial class RemoteControlWindow : Window
             _remoteService.SendCommand(new { action = "scancode", code = sc, state = "up" });
     }
 
-    // ===================================================================
     // Low-Level Keyboard Hook (Windows only)
-    // ===================================================================
 
     private void InstallKeyboardHook()
     {
@@ -167,9 +172,7 @@ public partial class RemoteControlWindow : Window
         return true;
     }
 
-    // ===================================================================
     // ViewModel property sync
-    // ===================================================================
 
     private void ViewModel_PropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
@@ -193,9 +196,7 @@ public partial class RemoteControlWindow : Window
         }
     }
 
-    // ===================================================================
     // Video frame rendering
-    // ===================================================================
 
     private void OnVideoFrame(byte[] data, int w, int h)
     {
@@ -206,16 +207,19 @@ public partial class RemoteControlWindow : Window
         {
             try
             {
+                if (_remoteService == null) return;
                 if (_bitmap == null || _videoWidth != w || _videoHeight != h)
                 {
                     _videoWidth = w;
                     _videoHeight = h;
+                    var previous = _bitmap;
                     _bitmap = new WriteableBitmap(
                         new PixelSize(w, h),
                         new Vector(96, 96),
                         PixelFormat.Bgra8888,
                         AlphaFormat.Opaque);
                     VideoImage.Source = _bitmap;
+                    previous?.Dispose();
                 }
 
                 using (var fb = _bitmap.Lock())
@@ -243,9 +247,7 @@ public partial class RemoteControlWindow : Window
         }, DispatcherPriority.Render);
     }
 
-    // ===================================================================
     // Mouse Input
-    // ===================================================================
 
     private DateTime _lastMouseMove = DateTime.MinValue;
 
@@ -324,9 +326,7 @@ public partial class RemoteControlWindow : Window
             _remoteService.SendCommand(new { action = "scroll", clicks });
     }
 
-    // ===================================================================
     // Keyboard Input (Linux/macOS fallback — no LL hook available)
-    // ===================================================================
 
     private void Window_KeyDown(object? sender, KeyEventArgs e)
     {

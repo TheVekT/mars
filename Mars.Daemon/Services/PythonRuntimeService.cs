@@ -16,10 +16,6 @@ public class PythonRuntimeService
         _basePath = AppDomain.CurrentDomain.BaseDirectory;
     }
 
-    // -------------------------------------------------------------------------
-    // Path resolution
-    // -------------------------------------------------------------------------
-
     /// <summary>Returns the path to the bundled Python executable.</summary>
     public string PythonExePath =>
         OperatingSystem.IsWindows()
@@ -28,10 +24,6 @@ public class PythonRuntimeService
 
     /// <summary>Returns the path to the server entry script.</summary>
     public string ServerScriptPath => Path.Combine(_basePath, "mars-server", "server.py");
-
-    // -------------------------------------------------------------------------
-    // Pre-flight checks
-    // -------------------------------------------------------------------------
 
     /// <summary>Ensures the Python executable and its tools have execution permissions on Linux (chmod 755).</summary>
     public void EnsureExecutionPermissions()
@@ -43,7 +35,6 @@ public class PythonRuntimeService
             var binDir = Path.Combine(_basePath, "python-runtime", "linux", "bin");
             if (!Directory.Exists(binDir)) return;
 
-            // List of binaries that must be executable
             var binaries = new[] { "python", "python3.12", "pip", "pip3", "pip3.12" };
 
             foreach (var binaryName in binaries)
@@ -79,8 +70,6 @@ public class PythonRuntimeService
 
         if (IsPipWorking(pipExe)) return;
 
-        Console.WriteLine("[Runtime] pip is missing or corrupted. Attempting recovery...");
-
         if (!File.Exists(getPipScript))
         {
             Console.WriteLine("[Runtime] Error: get-pip.py was not found — cannot restore pip.");
@@ -89,23 +78,12 @@ public class PythonRuntimeService
 
         try
         {
-            var info = new ProcessStartInfo
-            {
-                FileName = pythonExe,
-                Arguments = $"\"{getPipScript}\" --no-warn-script-location",
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                WorkingDirectory = pythonDir
-            };
-
-            using var proc = Process.Start(info);
-            proc?.WaitForExit(60_000);
-
-            Console.WriteLine(proc?.ExitCode == 0
-                ? "[Runtime] pip restored successfully."
-                : $"[Runtime] pip installation finished with exit code: {proc?.ExitCode}");
+            var info = new ProcessStartInfo(pythonExe) { WorkingDirectory = pythonDir };
+            info.ArgumentList.Add(getPipScript);
+            info.ArgumentList.Add("--no-warn-script-location");
+            var (exitCode, _) = ChildProcess.RunAsync(info, TimeSpan.FromSeconds(60)).GetAwaiter().GetResult();
+            if (exitCode != 0)
+                Console.Error.WriteLine($"[Runtime] pip recovery failed (exit code {exitCode}).");
         }
         catch (Exception ex)
         {
@@ -113,27 +91,14 @@ public class PythonRuntimeService
         }
     }
 
-    // -------------------------------------------------------------------------
-    // Private helpers
-    // -------------------------------------------------------------------------
-
     private static bool IsPipWorking(string pipExe)
     {
         if (!File.Exists(pipExe)) return false;
         try
         {
-            var info = new ProcessStartInfo
-            {
-                FileName = pipExe,
-                Arguments = "--version",
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
-            using var proc = Process.Start(info);
-            proc?.WaitForExit(3_000);
-            return proc?.ExitCode == 0;
+            var (exitCode, _) = ChildProcess.RunAsync(new ProcessStartInfo(pipExe, "--version"), TimeSpan.FromSeconds(3))
+                .GetAwaiter().GetResult();
+            return exitCode == 0;
         }
         catch
         {

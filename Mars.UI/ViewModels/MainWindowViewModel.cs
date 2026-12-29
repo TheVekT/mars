@@ -1,10 +1,12 @@
+using System;
+using System.ComponentModel;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Mars.UI.Stores;
 
 namespace Mars.UI.ViewModels;
 
-public partial class MainWindowViewModel : ViewModelBase
+public partial class MainWindowViewModel : ViewModelBase, IDisposable
 {
     public AppStore AppStore { get; }
     
@@ -28,17 +30,19 @@ public partial class MainWindowViewModel : ViewModelBase
         
         AppStore.CurrentView = ConnectionViewModel;
 
-        AppStore.PropertyChanged += (s, e) =>
-        {
-            if (e.PropertyName == nameof(AppStore.CurrentView))
-            {
-                OnPropertyChanged(nameof(IsConnectionPageChecked));
-                OnPropertyChanged(nameof(IsServerPageChecked));
-                OnPropertyChanged(nameof(IsSettingsPageChecked));
-            }
-        };
+        AppStore.PropertyChanged += OnAppStorePropertyChanged;
     }
-    
+
+    private void OnAppStorePropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName != nameof(AppStore.CurrentView)) return;
+        OnPropertyChanged(nameof(IsConnectionPageChecked));
+        OnPropertyChanged(nameof(IsServerPageChecked));
+        OnPropertyChanged(nameof(IsSettingsPageChecked));
+    }
+
+    public void Dispose() => AppStore.PropertyChanged -= OnAppStorePropertyChanged;
+
     [RelayCommand]
     private void ToggleMenu()
     {

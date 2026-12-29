@@ -1,6 +1,5 @@
 using System;
 using System.Diagnostics;
-using System.IO;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -9,14 +8,11 @@ namespace Mars.UI.Services;
 
 /// <summary>
 /// Decodes raw H264 NAL units via FFmpeg process, outputting BGRA frames.
-/// Replaces LibVLC for video to eliminate imem demuxer errors and reduce latency.
 /// </summary>
 public class VideoFrameDecoder : IDisposable
 {
     private Process? _ffmpeg;
-    private int _width;
-    private int _height;
-    private readonly TaskCompletionSource<(int w, int h)> _resolutionTcs = new();
+    private readonly TaskCompletionSource<(int w, int h)> _resolutionTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private CancellationTokenSource? _cts;
 
     /// <summary>
@@ -40,11 +36,10 @@ public class VideoFrameDecoder : IDisposable
             CreateNoWindow = true
         };
 
-        _ffmpeg = Process.Start(psi);
-        if (_ffmpeg == null) throw new InvalidOperationException("Failed to start FFmpeg.");
-
-        _ = Task.Run(() => ParseStderr(_cts.Token));
-        _ = Task.Run(() => ReadFrames(_cts.Token));
+        var process = _ffmpeg = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start FFmpeg.");
+        var ct = _cts.Token;
+        _ = Task.Run(() => ParseStderr(process, ct), ct);
+        _ = Task.Run(() => ReadFrames(process, ct), ct);
     }
 
     /// <summary>
@@ -54,23 +49,23 @@ public class VideoFrameDecoder : IDisposable
     {
         try
         {
-            _ffmpeg?.StandardInput.BaseStream.Write(data, offset, count);
-            _ffmpeg?.StandardInput.BaseStream.Flush();
+            var stream = _ffmpeg?.StandardInput.BaseStream;
+            stream?.Write(data, offset, count);
+            stream?.Flush();
         }
         catch { }
     }
 
-    private async Task ParseStderr(CancellationToken ct)
+    private async Task ParseStderr(Process process, CancellationToken ct)
     {
         try
         {
-            var reader = _ffmpeg!.StandardError;
+            var reader = process.StandardError;
             while (!ct.IsCancellationRequested)
             {
                 string? line = await reader.ReadLineAsync(ct);
                 if (line == null) break;
 
-                // Generic regex for "1920x1080" with sanity checks
                 var match = Regex.Match(line, @"(\d{3,5})x(\d{3,5})");
                 if (match.Success && !_resolutionTcs.Task.IsCompleted)
                 {
@@ -78,24 +73,23 @@ public class VideoFrameDecoder : IDisposable
                     int h = int.Parse(match.Groups[2].Value);
                     if (w >= 160 && h >= 120) // Skip small or invalid matches
                     {
-                        _width = w;
-                        _height = h;
                         _resolutionTcs.TrySetResult((w, h));
                     }
                 }
             }
         }
         catch { }
+        finally { _resolutionTcs.TrySetCanceled(ct); }
     }
 
-    private async Task ReadFrames(CancellationToken ct)
+    private async Task ReadFrames(Process process, CancellationToken ct)
     {
         try
         {
             var (w, h) = await _resolutionTcs.Task.WaitAsync(ct);
             int frameSize = w * h * 4; // BGRA = 4 bytes per pixel
             byte[] frameBuffer = new byte[frameSize];
-            var stdout = _ffmpeg!.StandardOutput.BaseStream;
+            var stdout = process.StandardOutput.BaseStream;
 
             while (!ct.IsCancellationRequested)
             {
@@ -118,22 +112,16 @@ public class VideoFrameDecoder : IDisposable
 
     public void Dispose()
     {
-        _cts?.Cancel();
-
+        using var cts = Interlocked.Exchange(ref _cts, null);
+        cts?.Cancel();
+        using var process = Interlocked.Exchange(ref _ffmpeg, null);
+        if (process == null) return;
         try
         {
-            if (_ffmpeg != null && !_ffmpeg.HasExited)
-            {
-                try { _ffmpeg.StandardInput.Close(); } catch { }
-                if (!_ffmpeg.WaitForExit(1000))
-                    _ffmpeg.Kill();
-            }
-            _ffmpeg?.Dispose();
+            if (process.HasExited) return;
+            try { process.StandardInput.Close(); } catch { }
+            if (!process.WaitForExit(1000)) process.Kill();
         }
-        catch { }
-
-        _ffmpeg = null;
-        _cts?.Dispose();
-        _cts = null;
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
     }
 }

@@ -27,33 +27,27 @@ public partial class FileExplorerWindow : Window
         _vm = new FileExplorerViewModel();
         DataContext = _vm;
 
-        // Wire dialog delegates
         _vm.ShowConfirmDialog = msg => ConfirmDialog.Show(this, msg);
         _vm.ShowOverwriteDialog = fileName => OverwriteDialog.Show(this, fileName);
         _vm.ShowRenameDialog = ShowInputDialog;
         _vm.ShowNewFolderDialog = title => ShowInputDialog(title, "");
 
-        // Wire selection sync
         LocalFileList.SelectionChanged += OnLocalSelectionChanged;
         RemoteFileList.SelectionChanged += OnRemoteSelectionChanged;
 
-        // Wire double-click navigation
         LocalFileList.DoubleTapped += OnLocalDoubleTapped;
         RemoteFileList.DoubleTapped += OnRemoteDoubleTapped;
 
-        // Wire context menu Open items
         if (this.FindControl<MenuItem>("LocalOpenMenuItem") is MenuItem localOpen)
             localOpen.Click += (_, _) => OpenLocalSelected();
         if (this.FindControl<MenuItem>("RemoteOpenMenuItem") is MenuItem remoteOpen)
             remoteOpen.Click += (_, _) => OpenRemoteSelected();
         
-        // Wire drag-drop
         LocalFileList.AddHandler(DragDrop.DropEvent, OnLocalDrop);
         LocalFileList.AddHandler(DragDrop.DragOverEvent, OnDragOver);
         RemoteFileList.AddHandler(DragDrop.DropEvent, OnRemoteDrop);
         RemoteFileList.AddHandler(DragDrop.DragOverEvent, OnDragOver);
 
-        // Initialize connection
         string ip = string.IsNullOrWhiteSpace(connVm.ActiveIpAddress) ? "localhost" : connVm.ActiveIpAddress;
         string port = string.IsNullOrWhiteSpace(connVm.ActivePort) ? "8000" : connVm.ActivePort;
         string token = connVm.ActiveToken ?? "";
@@ -64,12 +58,12 @@ public partial class FileExplorerWindow : Window
     protected override void OnClosed(EventArgs e)
     {
         _vm?.Cleanup();
+        _vm = null;
+        DataContext = null;
         base.OnClosed(e);
     }
 
-    // ===================================================================
     // Selection sync: ListBox selection → VM IsSelected
-    // ===================================================================
 
     private void OnLocalSelectionChanged(object? sender, SelectionChangedEventArgs e)
     {
@@ -90,9 +84,7 @@ public partial class FileExplorerWindow : Window
             item.IsSelected = selectedSet.Contains(item);
     }
 
-    // ===================================================================
     // Double-click navigation
-    // ===================================================================
 
     private void OnLocalDoubleTapped(object? sender, TappedEventArgs e)
     {
@@ -126,9 +118,7 @@ public partial class FileExplorerWindow : Window
             await _vm.RemoteNavigateToAsync(item.Path);
     }
 
-    // ===================================================================
     // Drag and Drop
-    // ===================================================================
 
     private void OnDragOver(object? sender, DragEventArgs e)
     {
@@ -147,9 +137,7 @@ public partial class FileExplorerWindow : Window
         if (_vm != null) _vm.TransferToRemoteCommand.Execute(null);
     }
 
-    // ===================================================================
     // Input dialog (for rename / new folder)
-    // ===================================================================
 
     private async Task<string?> ShowInputDialog(string title, string defaultValue)
     {

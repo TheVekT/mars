@@ -1,9 +1,6 @@
 using System;
 using Avalonia;
 using Avalonia.Controls.ApplicationLifetimes;
-using Avalonia.Data.Core;
-using Avalonia.Data.Core.Plugins;
-using System.Linq;
 using Avalonia.Markup.Xaml;
 using Launcher.Core.Services.IO;
 using Mars.UI.Services;
@@ -16,7 +13,7 @@ namespace Mars.UI;
 
 public partial class App : Application
 {
-    public static IServiceProvider Services { get; private set; }
+    public static IServiceProvider Services { get; private set; } = null!;
 
     
     public override void Initialize()
@@ -45,12 +42,18 @@ public partial class App : Application
         services.AddSingleton<ConnectionViewModel>();
         services.AddSingleton<ServerViewModel>();
         
-        Services = services.BuildServiceProvider();
+        var provider = services.BuildServiceProvider();
+        Services = provider;
         
         LocalizationService.Instance = (LocalizationService)Services.GetRequiredService<ILocalizationService>();
         
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
+            desktop.Exit += (_, _) =>
+            {
+                provider.Dispose();
+                Services = null!;
+            };
             desktop.MainWindow = new MainWindow
             {
                 DataContext = Services.GetRequiredService<MainWindowViewModel>(),

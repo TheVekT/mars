@@ -26,7 +26,7 @@ public interface IMarketplaceService
     List<MarketplaceModule> GetAvailableUpdates(List<ModuleInfo> installedModules, List<ModuleInfo> registeredModules);
 }
 
-public class MarketplaceService : IMarketplaceService
+public class MarketplaceService : IMarketplaceService, IDisposable
 {
     private const string MarketplaceUrl = "https://raw.githubusercontent.com/TheVekT/mars-hub/refs/heads/main/index.json";
     private readonly HttpClient _httpClient;
@@ -113,4 +113,6 @@ public class MarketplaceService : IMarketplaceService
 
         return availableUpdates;
     }
+
+    public void Dispose() => _httpClient.Dispose();
 }

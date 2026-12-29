@@ -11,7 +11,6 @@
         Background="{DynamicResource SystemControlBackgroundAltHighBrush}">
 
     <Window.Resources>
-        <!-- Navigation -->
         <GeometryGroup x:Key="Icon.Back">
             <Geometry>M19 12H5</Geometry>
             <Geometry>M12 19l-7-7 7-7</Geometry>
@@ -26,7 +25,6 @@
             <Geometry>M2 12s4-7 10-7 10 7 10 7-4 7-10 7-10-7-10-7z</Geometry>
             <Geometry>M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z</Geometry>
         </GeometryGroup>
-        <!-- Clipboard -->
         <GeometryGroup x:Key="Icon.Copy">
             <Geometry>M9 9h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2z</Geometry>
             <Geometry>M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1</Geometry>
@@ -42,7 +40,6 @@
             <Geometry>M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2</Geometry>
             <Geometry>M9 2h6a1 1 0 0 1 1 1v1a1 1 0 0 1-1 1H9a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1z</Geometry>
         </GeometryGroup>
-        <!-- File ops -->
         <GeometryGroup x:Key="Icon.Trash">
             <Geometry>M3 6h18</Geometry>
             <Geometry>M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6</Geometry>
@@ -83,20 +80,16 @@
     </Window.Styles>
 
     <Grid RowDefinitions="*, Auto">
-        <!-- Main dual-pane area -->
         <Grid Grid.Row="0" ColumnDefinitions="*, 5, *">
 
-            <!-- ============ LOCAL PANEL (LEFT) ============ -->
             <Border Grid.Column="0" Margin="8,8,4,8" BorderBrush="{DynamicResource SystemControlForegroundBaseMediumBrush}" 
                     BorderThickness="1" CornerRadius="6">
                 <Grid RowDefinitions="Auto, Auto, *">
-                    <!-- Header -->
                     <Border Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}" Padding="8" CornerRadius="6,6,0,0">
                         <TextBlock Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[FileExplorerWindow.LocalFS]}" 
                                    FontWeight="Bold" FontSize="13"/>
                     </Border>
                     
-                    <!-- Toolbar + Path -->
                     <StackPanel Grid.Row="1" Margin="6,4">
                         <StackPanel Orientation="Horizontal" Spacing="2">
                             <Button Classes="toolbar-btn" ToolTip.Tip="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[FileExplorer.Back]}"
@@ -143,7 +136,6 @@
                                    Margin="2,4,2,0" TextTrimming="CharacterEllipsis"/>
                     </StackPanel>
                     
-                    <!-- File list -->
                     <ListBox Grid.Row="2" x:Name="LocalFileList"
                              ItemsSource="{Binding LocalItems}" 
                              SelectionMode="Multiple"
@@ -192,17 +184,14 @@
 
             <GridSplitter Grid.Column="1" Background="Transparent" ResizeDirection="Columns"/>
 
-            <!-- ============ REMOTE PANEL (RIGHT) ============ -->
             <Border Grid.Column="2" Margin="4,8,8,8" BorderBrush="{DynamicResource SystemControlForegroundBaseMediumBrush}" 
                     BorderThickness="1" CornerRadius="6">
                 <Grid RowDefinitions="Auto, Auto, *">
-                    <!-- Header -->
                     <Border Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}" Padding="8" CornerRadius="6,6,0,0">
                         <TextBlock Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[FileExplorerWindow.RemoteFS]}" 
                                    FontWeight="Bold" FontSize="13"/>
                     </Border>
                     
-                    <!-- Toolbar + Path -->
                     <StackPanel Grid.Row="1" Margin="6,4">
                         <StackPanel Orientation="Horizontal" Spacing="2">
                             <Button Classes="toolbar-btn" ToolTip.Tip="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[FileExplorer.Back]}"
@@ -249,7 +238,6 @@
                                    Margin="2,4,2,0" TextTrimming="CharacterEllipsis"/>
                     </StackPanel>
                     
-                    <!-- File list -->
                     <ListBox Grid.Row="2" x:Name="RemoteFileList"
                              ItemsSource="{Binding RemoteItems}" 
                              SelectionMode="Multiple"
@@ -297,10 +285,8 @@
             </Border>
         </Grid>
 
-        <!-- ============ BOTTOM STATUS / PROGRESS BAR ============ -->
         <Border Grid.Row="1" Padding="10,6" Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}">
             <Grid ColumnDefinitions="*, Auto">
-                <!-- Transfer progress -->
                 <StackPanel Orientation="Horizontal" Spacing="10" IsVisible="{Binding IsTransferring}" VerticalAlignment="Center">
                     <TextBlock Text="{Binding TransferStatus}" FontSize="12" VerticalAlignment="Center"/>
                     <ProgressBar Value="{Binding TransferProgress}" Width="250" Height="14" Minimum="0" Maximum="100"/>
@@ -311,7 +297,6 @@
                     </Button>
                 </StackPanel>
                 
-                <!-- Error message -->
                 <TextBlock Text="{Binding ErrorMessage}" Foreground="#e74c3c" FontSize="12" 
                            VerticalAlignment="Center" IsVisible="{Binding ErrorMessage, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"/>
             </Grid>

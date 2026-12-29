@@ -16,7 +16,7 @@ public interface ISettingsService
     void Initialize(INotifyPropertyChanged store);
 }
 
-public class SettingsService : ISettingsService
+public class SettingsService : ISettingsService, IDisposable
 {
     private readonly string _settingsFilePath;
     
@@ -24,9 +24,10 @@ public class SettingsService : ISettingsService
     
     private readonly HashSet<INotifyPropertyChanged> _registeredStores = new HashSet<INotifyPropertyChanged>();
     
-    private Dictionary<string, Dictionary<string, JsonElement>> _cachedJsonData;
+    private Dictionary<string, Dictionary<string, JsonElement>> _cachedJsonData = new();
     
-    private CancellationTokenSource _debounceCts;
+    private bool _disposed;
+    private CancellationTokenSource? _debounceCts;
 
     public SettingsService(IPathsService pathsService)
     {
@@ -53,16 +54,14 @@ public class SettingsService : ISettingsService
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"[SettingsService] Error reading global json : {ex.Message}");
+            Console.WriteLine($"[SettingsService] Could not read settings: {ex.Message}");
             _cachedJsonData = new Dictionary<string, Dictionary<string, JsonElement>>();
         }
     }
 
     public void Initialize(INotifyPropertyChanged store)
     {
-        if (store == null || _registeredStores.Contains(store)) return;
-
-        _registeredStores.Add(store);
+        if (_disposed || !_registeredStores.Add(store)) return;
         
         InjectStoreData(store);
         
@@ -82,7 +81,7 @@ public class SettingsService : ISettingsService
             {
                 if (Attribute.IsDefined(prop, typeof(SettingPropertyAttribute)) && storeData.TryGetValue(prop.Name, out var jsonElement))
                 {
-                    object value = JsonSerializer.Deserialize(jsonElement.GetRawText(), prop.PropertyType);
+                    object? value = JsonSerializer.Deserialize(jsonElement.GetRawText(), prop.PropertyType);
                     if (value != null)
                     {
                         prop.SetValue(store, value);
@@ -92,13 +91,13 @@ public class SettingsService : ISettingsService
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"[SettingsService] Error injecting in {storeName}: {ex.Message}");
+            Console.WriteLine($"[SettingsService] Could not load settings for {storeName}: {ex.Message}");
         }
     }
 
-    private void OnStorePropertyChanged(object sender, PropertyChangedEventArgs e)
+    private void OnStorePropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (sender is INotifyPropertyChanged store)
+        if (sender is INotifyPropertyChanged store && e.PropertyName is { Length: > 0 })
         {
             var prop = store.GetType().GetProperty(e.PropertyName);
             if (prop != null && Attribute.IsDefined(prop, typeof(SettingPropertyAttribute)))
@@ -108,34 +107,54 @@ public class SettingsService : ISettingsService
         }
     }
 
-    private async void TriggerSave()
+    private void TriggerSave()
     {
+        if (_disposed) return;
         _debounceCts?.Cancel();
         _debounceCts = new CancellationTokenSource();
-        var token = _debounceCts.Token;
+        _ = SaveAfterDelayAsync(_debounceCts);
+    }
 
+    private async Task SaveAfterDelayAsync(CancellationTokenSource debounce)
+    {
+        var ct = debounce.Token;
         try
         {
-            await Task.Delay(500, token); 
-            
-            if (!token.IsCancellationRequested)
-            {
-                PerformSave();
-            }
+            await Task.Delay(500, ct);
+            if (!ct.IsCancellationRequested) PerformSave();
         }
-        catch (TaskCanceledException) { }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        finally
+        {
+            if (ReferenceEquals(_debounceCts, debounce)) _debounceCts = null;
+            debounce.Dispose();
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        if (_debounceCts is { } pending)
+        {
+            pending.Cancel();
+            PerformSave();
+        }
+        foreach (var store in _registeredStores)
+            store.PropertyChanged -= OnStorePropertyChanged;
+        _registeredStores.Clear();
     }
 
     private void PerformSave()
     {
         try
         {
-            var masterDict = new Dictionary<string, Dictionary<string, object>>();
+            var masterDict = new Dictionary<string, Dictionary<string, object?>>();
             
             foreach (var store in _registeredStores)
             {
                 string storeName = store.GetType().Name;
-                var storeSettings = new Dictionary<string, object>();
+                var storeSettings = new Dictionary<string, object?>();
                 var properties = store.GetType().GetProperties(BindingFlags.Public | BindingFlags.Instance);
 
                 foreach (var prop in properties)
@@ -155,11 +174,10 @@ public class SettingsService : ISettingsService
             var options = new JsonSerializerOptions { WriteIndented = true };
             string json = JsonSerializer.Serialize(masterDict, options);
             File.WriteAllText(_settingsFilePath, json);
-            Console.WriteLine("[SettingsService] Global settings successfully saved!");
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"[SettingsService] Saving error: {ex.Message}");
+            Console.WriteLine($"[SettingsService] Could not save settings: {ex.Message}");
         }
     }
 }

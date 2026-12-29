@@ -21,7 +21,7 @@ public partial class AppStore: ViewModelBase
     
     private LanguageModel _selectedLanguage;
     [ObservableProperty]
-    private object _currentView;
+    private object? _currentView;
     [ObservableProperty]
     [property: SettingProperty]
     private int _selectedThemeIndex;
@@ -51,8 +51,9 @@ public partial class AppStore: ViewModelBase
     {
         _settingsService = settingsService;
         
-        LocalizationService.Instance.GetAvailableLanguages().ForEach(lang => AvailableLanguages.Add(lang));
-        SelectedLanguage = AvailableLanguages.FirstOrDefault(l => l.Code == "en-US") ?? AvailableLanguages.FirstOrDefault();
+        LocalizationService.Instance.GetAvailableLanguages().ForEach(AvailableLanguages.Add);
+        _selectedLanguage = AvailableLanguages[0];
+        LocalizationService.Instance.LoadLanguage(_selectedLanguage.Code);
         
         SelectedThemeIndex = 0;
         AutoUpdateModules = true;
@@ -81,9 +82,9 @@ public partial class AppStore: ViewModelBase
         {
             if (value == null) return;
             
-            var actualLanguage = AvailableLanguages.FirstOrDefault(l => l.Code == value.Code) ?? AvailableLanguages.FirstOrDefault();
+            var actualLanguage = AvailableLanguages.FirstOrDefault(l => l.Code == value.Code);
 
-            if (_selectedLanguage != actualLanguage)
+            if (actualLanguage is not null && _selectedLanguage != actualLanguage)
             {
                 _selectedLanguage = actualLanguage;
                 OnPropertyChanged(nameof(SelectedLanguage));

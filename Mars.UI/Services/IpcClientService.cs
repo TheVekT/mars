@@ -1,8 +1,9 @@
 using System;
 using System.Collections.Generic;
-using System.IO.Pipes;
+using System.IO;
 using System.Text.Json;
 using System.Threading.Tasks;
+using Mars.Shared.Ipc;
 using Mars.Shared.Models;
 
 namespace Mars.UI.Services;
@@ -31,73 +32,34 @@ public interface IIpcClientService
 
 public class IpcClientService : IIpcClientService
 {
-    private const string PipeName = "MarsDaemonPipe";
-    private const int TimeoutMs = 3000;
+    private readonly DaemonPipeClient _pipe = new();
 
     private async Task<IpcResponse?> SendCommandAsync(string command, string payload = "")
     {
         try
         {
-            var request = new IpcRequest 
-            { 
-                Command = command,
-                Payload = payload
-            };
-
-            await using var pipeClient = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
-            await pipeClient.ConnectAsync(TimeoutMs);
-
-            await using var writer = new System.IO.StreamWriter(pipeClient, leaveOpen: true) { AutoFlush = true };
-            using var reader = new System.IO.StreamReader(pipeClient, leaveOpen: true);
-            
-            var requestJson = JsonSerializer.Serialize(request);
-            await writer.WriteLineAsync(requestJson);
-            
-            var responseJson = await reader.ReadLineAsync();
-            if (string.IsNullOrWhiteSpace(responseJson)) return null;
-
-            return JsonSerializer.Deserialize<IpcResponse>(responseJson);
+            return await _pipe.SendAsync(new IpcRequest { Command = command, Payload = payload });
         }
-        catch (TimeoutException)
+        catch (Exception ex) when (ex is IOException or TimeoutException or JsonException or UnauthorizedAccessException)
         {
-            Console.WriteLine("[IpcClientService] Connection to daemon timed out.");
-            return null;
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"[IpcClientService] Error sending command '{command}': {ex.Message}");
             return null;
         }
     }
 
-    public async Task<DaemonStatus?> GetStatusAsync()
-    {
-        var response = await SendCommandAsync("STATUS");
-        if (response != null && response.IsSuccess && !string.IsNullOrWhiteSpace(response.Data))
-        {
-            try { return JsonSerializer.Deserialize<DaemonStatus>(response.Data); } catch { }
-        }
-        return null;
-    }
+    public Task<DaemonStatus?> GetStatusAsync() => ReadDataAsync<DaemonStatus>("STATUS");
 
-    public async Task<DaemonStatus?> StartServerAsync()
-    {
-        var response = await SendCommandAsync("START");
-        if (response != null && response.IsSuccess && !string.IsNullOrWhiteSpace(response.Data))
-        {
-            try { return JsonSerializer.Deserialize<DaemonStatus>(response.Data); } catch { }
-        }
-        return null;
-    }
+    public Task<DaemonStatus?> StartServerAsync() => ReadDataAsync<DaemonStatus>("START");
 
-    public async Task<DaemonStatus?> StopServerAsync()
+    public Task<DaemonStatus?> StopServerAsync() => ReadDataAsync<DaemonStatus>("STOP");
+
+    private async Task<T?> ReadDataAsync<T>(string command) where T : class
     {
-        var response = await SendCommandAsync("STOP");
-        if (response != null && response.IsSuccess && !string.IsNullOrWhiteSpace(response.Data))
-        {
-            try { return JsonSerializer.Deserialize<DaemonStatus>(response.Data); } catch { }
-        }
-        return null;
+        var response = await SendCommandAsync(command);
+        if (response?.IsSuccess != true || string.IsNullOrWhiteSpace(response.Data))
+            return null;
+
+        try { return JsonSerializer.Deserialize<T>(response.Data); }
+        catch (JsonException) { return null; }
     }
 
     public async Task<string> DumpSchemaAsync()
@@ -106,15 +68,8 @@ public class IpcClientService : IIpcClientService
         return response != null && response.IsSuccess ? response.Data : string.Empty;
     }
 
-    public async Task<List<ModuleInfo>> GetModulesAsync()
-    {
-        var response = await SendCommandAsync("GET-MODULES");
-        if (response != null && response.IsSuccess && !string.IsNullOrWhiteSpace(response.Data))
-        {
-            try { return JsonSerializer.Deserialize<List<ModuleInfo>>(response.Data) ?? new List<ModuleInfo>(); } catch { }
-        }
-        return new List<ModuleInfo>();
-    }
+    public async Task<List<ModuleInfo>> GetModulesAsync() =>
+        await ReadDataAsync<List<ModuleInfo>>("GET-MODULES") ?? [];
 
     public async Task<bool> SetModuleStateAsync(ModuleInfo module)
     {
@@ -158,7 +113,7 @@ public class IpcClientService : IIpcClientService
     {
         var response = await SendCommandAsync("GET-AUTOSTART");
         return response != null && response.IsSuccess &&
-               response.Data.Equals("true", StringComparison.OrdinalIgnoreCase);
+               string.Equals(response.Data, "true", StringComparison.OrdinalIgnoreCase);
     }
 
     public async Task<bool> SetAutostartAsync(bool enabled)

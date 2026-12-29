@@ -1,7 +1,9 @@
 using System.IO.Pipes;
 using System.Security.AccessControl;
 using System.Security.Principal;
+using System.Text;
 using System.Text.Json;
+using Mars.Shared.Ipc;
 using Mars.Shared.Models;
 
 namespace Mars.Daemon.Services;
@@ -10,7 +12,7 @@ public class IpcServerWorker : BackgroundService
 {
     private readonly PythonManager _pythonManager;
     private readonly ModulesService _modulesService;
-    private const string PipeName = "MarsDaemonPipe";
+    private const string PipeName = DaemonPipeClient.PipeName;
 
     public IpcServerWorker(PythonManager pythonManager, ModulesService modulesService)
     {
@@ -20,16 +22,8 @@ public class IpcServerWorker : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        // Auto-start the Python server if configured
         if (_pythonManager.GetAutostart())
-        {
-            Console.WriteLine("[Daemon] Autostart enabled — starting Python server.");
             _pythonManager.StartServer();
-        }
-        else
-        {
-            Console.WriteLine("[Daemon] Autostart disabled — Python server will not start automatically.");
-        }
 
         while (!stoppingToken.IsCancellationRequested)
         {
@@ -39,32 +33,28 @@ public class IpcServerWorker : BackgroundService
             {
                 await pipeServer.WaitForConnectionAsync(stoppingToken);
                 using var reader = new StreamReader(pipeServer, leaveOpen: true);
-                await using var writer = new StreamWriter(pipeServer, leaveOpen: true) { AutoFlush = true };
-
                 var command = await reader.ReadLineAsync(stoppingToken);
-                var response = await ProcessCommandAsync(command);
-                
-                await writer.WriteLineAsync(response);
+                var response = await ProcessCommandAsync(command, stoppingToken);
+                await pipeServer.WriteAsync(Encoding.UTF8.GetBytes(response + Environment.NewLine), stoppingToken);
             }
-            catch (OperationCanceledException) { break; }
-            catch (IOException)
-            {
-                // Client disconnected before the response was fully written.
-            }
-            catch (Exception ex) { Console.WriteLine($"[IPC Error] {ex.Message}"); }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
+            catch (IOException) { }
+            catch (Exception ex) { Console.Error.WriteLine($"[IPC] {ex.Message}"); }
         }
     }
 
     public override async Task StopAsync(CancellationToken cancellationToken)
     {
-        Console.WriteLine("[Daemon] Service is stopping. Shutting down Python server...");
-        _pythonManager.StopServer();
-        await base.StopAsync(cancellationToken);
+        try
+        {
+            await base.StopAsync(cancellationToken);
+        }
+        finally
+        {
+            await _pythonManager.ShutdownAsync();
+        }
     }
 
-    /// <summary>
-    /// Creates a named pipe server that allows regular users to connect.
-    /// </summary>
     private NamedPipeServerStream CreateNamedPipeServer()
     {
         if (OperatingSystem.IsWindows())
@@ -80,20 +70,27 @@ public class IpcServerWorker : BackgroundService
         {
             var pipe = new NamedPipeServerStream(PipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
             
-            var unixSocketPath = $"/tmp/CoreFxPipe_{PipeName}";
-            if (File.Exists(unixSocketPath))
+            try
             {
-                File.SetUnixFileMode(unixSocketPath,
-                    UnixFileMode.UserRead | UnixFileMode.UserWrite |
-                    UnixFileMode.GroupRead | UnixFileMode.GroupWrite |
-                    UnixFileMode.OtherRead | UnixFileMode.OtherWrite);
+                var unixSocketPath = Path.Combine(Path.GetTempPath(), $"CoreFxPipe_{PipeName}");
+                if (File.Exists(unixSocketPath))
+                {
+                    File.SetUnixFileMode(unixSocketPath,
+                        UnixFileMode.UserRead | UnixFileMode.UserWrite |
+                        UnixFileMode.GroupRead | UnixFileMode.GroupWrite |
+                        UnixFileMode.OtherRead | UnixFileMode.OtherWrite);
+                }
+                return pipe;
             }
-            
-            return pipe;
+            catch
+            {
+                pipe.Dispose();
+                throw;
+            }
         }
     }
 
-    private async Task<string> ProcessCommandAsync(string? rawRequest)
+    private async Task<string> ProcessCommandAsync(string? rawRequest, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(rawRequest))
             return JsonSerializer.Serialize(new IpcResponse { IsSuccess = false, Message = "Empty request" });
@@ -114,7 +111,7 @@ public class IpcServerWorker : BackgroundService
         IpcResponse response;
         try
         {
-            switch (request.Command.ToUpper())
+            switch (request.Command.ToUpperInvariant())
             {
                 case "START":
                     response = new IpcResponse { IsSuccess = true, Data = ExecuteStart() };
@@ -126,7 +123,7 @@ public class IpcServerWorker : BackgroundService
                     response = new IpcResponse { IsSuccess = true, Data = GetStatus() };
                     break;
                 case "DUMP-SCHEMA":
-                    response = new IpcResponse { IsSuccess = true, Data = _pythonManager.DumpSchema() };
+                    response = new IpcResponse { IsSuccess = true, Data = await _pythonManager.DumpSchemaAsync(cancellationToken) };
                     break;
                 case "GET-MODULES":
                     response = new IpcResponse { IsSuccess = true, Data = JsonSerializer.Serialize(_modulesService.GetModules()) };
@@ -156,7 +153,7 @@ public class IpcServerWorker : BackgroundService
                         }
                         else
                         {
-                            var success = await _modulesService.InstallModulesAsync(packageNames);
+                            var success = await _modulesService.InstallModulesAsync(packageNames, cancellationToken);
                             response = new IpcResponse { IsSuccess = success, Message = success ? "Modules installation process finished" : "Failed to install one or more modules" };
                         }
                     }
@@ -198,7 +195,8 @@ public class IpcServerWorker : BackgroundService
                     }
                     else
                     {
-                        var success = _pythonManager.UpdateServerConfig("--port", request.Payload);
+                        var success = int.TryParse(request.Payload, out var port) && port is >= 1 and <= 65535 &&
+                            _pythonManager.UpdateServerConfig("--port", port.ToString(System.Globalization.CultureInfo.InvariantCulture));
                         response = new IpcResponse { IsSuccess = success, Message = success ? "Port updated" : "Failed to update port" };
                     }
                     break;
@@ -212,7 +210,7 @@ public class IpcServerWorker : BackgroundService
                     response = new IpcResponse { IsSuccess = true, Data = _pythonManager.GetLogPath() };
                     break;
                 case "GET-AUTOSTART":
-                    response = new IpcResponse { IsSuccess = true, Data = _pythonManager.GetAutostart().ToString().ToLower() };
+                    response = new IpcResponse { IsSuccess = true, Data = _pythonManager.GetAutostart().ToString().ToLowerInvariant() };
                     break;
                 case "SET-AUTOSTART":
                     if (string.IsNullOrWhiteSpace(request.Payload))
@@ -244,7 +242,7 @@ public class IpcServerWorker : BackgroundService
                     break;
             }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
             response = new IpcResponse { IsSuccess = false, Message = $"Command execution failed: {ex.Message}" };
         }
@@ -266,12 +264,6 @@ public class IpcServerWorker : BackgroundService
 
     private string GetStatus()
     {
-        var statusObj = new
-        {
-            IsRunning = _pythonManager.IsRunning,
-            State = _pythonManager.CurrentState,
-            LastError = _pythonManager.LastError
-        };
-        return JsonSerializer.Serialize(statusObj);
+        return JsonSerializer.Serialize(_pythonManager.GetStatus());
     }
 }

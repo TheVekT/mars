@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Threading;
 
@@ -6,6 +7,8 @@ namespace Mars.UI.Views;
 
 public partial class ServerPage : UserControl
 {
+    private ViewModels.ServerViewModel? _dialogOwner;
+
     public ServerPage()
     {
         InitializeComponent();
@@ -25,35 +28,61 @@ public partial class ServerPage : UserControl
         }
     }
 
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        UpdateDialogOwner();
+    }
+
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        ClearDialogOwner();
+        base.OnDetachedFromVisualTree(e);
+    }
+
     protected override void OnDataContextChanged(System.EventArgs e)
     {
         base.OnDataContextChanged(e);
-        if (DataContext is ViewModels.ServerViewModel vm)
+        if (TopLevel.GetTopLevel(this) != null) UpdateDialogOwner();
+    }
+
+    private void UpdateDialogOwner()
+    {
+        ClearDialogOwner();
+        if (DataContext is not ViewModels.ServerViewModel vm) return;
+        _dialogOwner = vm;
+
+        vm.ShowMarketplaceDialogAsync = async (availableUpdates) =>
         {
-            vm.ShowMarketplaceDialogAsync = async (availableUpdates) =>
+            var window = new Windows.MarketplaceWindow
             {
-                var window = new Windows.MarketplaceWindow
-                {
-                    DataContext = new ViewModels.MarketplaceWindowViewModel(availableUpdates)
-                };
-                
-                var topLevel = TopLevel.GetTopLevel(this);
-                if (topLevel is Window mainWindow)
-                {
-                    return await window.ShowDialog<IEnumerable<string>>(mainWindow);
-                }
-                return new List<string>();
+                DataContext = new ViewModels.MarketplaceWindowViewModel(availableUpdates)
             };
 
-            vm.ShowConfirmDialogAsync = async (message) =>
+            var topLevel = TopLevel.GetTopLevel(this);
+            if (topLevel is Window mainWindow)
             {
-                var topLevel = TopLevel.GetTopLevel(this);
-                if (topLevel is Window mainWindow)
-                {
-                    return await Windows.ConfirmDialog.Show(mainWindow, message);
-                }
-                return false;
-            };
-        }
+                return await window.ShowDialog<IEnumerable<string>>(mainWindow);
+            }
+            return new List<string>();
+        };
+
+        vm.ShowConfirmDialogAsync = async (message) =>
+        {
+            var topLevel = TopLevel.GetTopLevel(this);
+            if (topLevel is Window mainWindow)
+            {
+                return await Windows.ConfirmDialog.Show(mainWindow, message);
+            }
+            return false;
+        };
+    }
+
+    private void ClearDialogOwner()
+    {
+        if (_dialogOwner is not { } vm) return;
+        _dialogOwner = null;
+        vm.ShowMarketplaceDialogAsync = null;
+        vm.ShowConfirmDialogAsync = null;
     }
 }

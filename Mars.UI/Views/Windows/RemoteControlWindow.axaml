@@ -10,7 +10,6 @@
         Background="Black">
     
     <Grid RowDefinitions="Auto, *">
-        <!-- Control Panel -->
         <Border Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}" Padding="15,10">
             <StackPanel Orientation="Horizontal" Spacing="20">
                 <TextBlock Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[ConnectionDashboard.RemoteControl]}" FontSize="16" FontWeight="Bold" VerticalAlignment="Center"/>
@@ -41,12 +40,10 @@
             </StackPanel>
         </Border>
         
-        <!-- Video Stream Area -->
         <Grid Grid.Row="1" Background="Black" Name="VideoContainer">
             <Image x:Name="VideoImage" Stretch="Uniform" RenderOptions.BitmapInterpolationMode="LowQuality" />
             <TextBlock x:Name="StatusTextBlock" Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[RemoteControlWindow.VideoStreamArea]}" Foreground="Gray" HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False"/>
             
-            <!-- Transparent overlay for input capture (works directly now — no HwndHost!) -->
             <Border x:Name="InputOverlay" Background="Transparent" Focusable="True" />
         </Grid>
     </Grid>

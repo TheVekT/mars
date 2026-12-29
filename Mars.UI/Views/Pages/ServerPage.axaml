@@ -27,7 +27,6 @@
                 Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[ServerPage.SubTitle]}" />
         </StackPanel>
         <Grid Grid.Row="1">
-            <!--  Main content: visible when daemon is connected  -->
             <ScrollViewer
                 HorizontalScrollBarVisibility="Disabled"
                 IsVisible="{Binding IsDaemonConnected}"
@@ -243,7 +242,6 @@
                 </StackPanel>
             </ScrollViewer>
 
-            <!--  Offline overlay: visible when daemon is not connected  -->
             <StackPanel
                 HorizontalAlignment="Center"
                 IsVisible="{Binding !IsDaemonConnected}"

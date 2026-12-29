@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Collections.Specialized;
@@ -18,11 +18,12 @@ public interface ISessionsService
     void TriggerSave();
 }
 
-public class SessionsService : ISessionsService
+public class SessionsService : ISessionsService, IDisposable
 {
     private readonly string _sessionsFilePath;
     private readonly JsonSerializerOptions _jsonOptions;
     
+    private bool _disposed;
     private CancellationTokenSource? _debounceCts;
     public ObservableCollection<SessionViewModel> Sessions { get; }
 
@@ -60,44 +61,61 @@ public class SessionsService : ISessionsService
                 }
             }
         }
-        catch (Exception)
+        catch (Exception ex)
         {
-            /* Fail silently or log */
+            Console.Error.WriteLine($"[SessionsService] Could not read sessions: {ex.Message}");
         }
     }
 
     private void OnCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e) => TriggerSave();
     
-    public async void TriggerSave()
+    public void TriggerSave()
     {
+        if (_disposed) return;
         _debounceCts?.Cancel();
         _debounceCts = new CancellationTokenSource();
-        var token = _debounceCts.Token;
+        _ = SaveAfterDelayAsync(_debounceCts);
+    }
 
+    private async Task SaveAfterDelayAsync(CancellationTokenSource debounce)
+    {
+        var ct = debounce.Token;
         try
         {
-            await Task.Delay(500, token);
-            
-            if (!token.IsCancellationRequested)
-            {
-                PerformSave();
-            }
+            await Task.Delay(500, ct);
+            if (!ct.IsCancellationRequested) PerformSave();
         }
-        catch (TaskCanceledException) { }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        finally
+        {
+            if (ReferenceEquals(_debounceCts, debounce)) _debounceCts = null;
+            debounce.Dispose();
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        if (_debounceCts is { } pending)
+        {
+            pending.Cancel();
+            PerformSave();
+        }
+        Sessions.CollectionChanged -= OnCollectionChanged;
     }
 
     private void PerformSave()
     {
         try
         {
-            // Extract models from viewmodels for serialization
             var models = Sessions.Select(x => x.Model).ToList();
             string json = JsonSerializer.Serialize(models, _jsonOptions);
             File.WriteAllText(_sessionsFilePath, json);
         }
-        catch (Exception)
+        catch (Exception ex)
         {
-            /* Fail silently or log */
+            Console.Error.WriteLine($"[SessionsService] Could not save sessions: {ex.Message}");
         }
     }
 }

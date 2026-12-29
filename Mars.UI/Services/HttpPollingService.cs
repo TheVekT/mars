@@ -1,46 +1,31 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
-using Avalonia.Threading;
 
 namespace Mars.UI.Services;
 
+// Owned by the connection view model; subscriptions and callbacks run on the UI thread.
 public class HttpPollingService : IDisposable
 {
+    private sealed class EndpointSubscription(int intervalMs)
+    {
+        public int IntervalMs { get; set; } = intervalMs;
+        public List<(Func<bool> IsActive, Action<string, JsonElement?> Callback)> Callbacks { get; } = new();
+        public (string Raw, JsonElement? Json)? LastPayload { get; set; }
+    }
+
     private readonly IMarsApiClient _apiClient;
     private readonly string _ip;
     private readonly string _port;
     private readonly string _token;
-
-    private class EndpointSubscription
-    {
-        public string Endpoint { get; }
-        public int IntervalMs { get; set; }
-        public List<Action<string, JsonElement?>> Callbacks { get; } = new();
-        public Func<bool> IsActive { get; set; }
-        public JsonElement? LastJsonPayload { get; set; }
-        public string LastRawPayload { get; set; } = string.Empty;
-        public bool IsRunning { get; set; }
-        public CancellationTokenSource? Cts { get; set; }
-
-        public EndpointSubscription(string endpoint, int intervalMs, Func<bool> isActive)
-        {
-            Endpoint = endpoint;
-            IntervalMs = intervalMs;
-            IsActive = isActive;
-        }
-    }
-
-    private readonly ConcurrentDictionary<string, EndpointSubscription> _subscriptions = new();
-    private int _generation = 0;
-    
-    private int _consecutiveFailures = 0;
     private readonly Action? _onConnectionLost;
-    private const int MaxConsecutiveFailures = 8; // If 8 requests in a row fail, assume connection is lost
+    private readonly Dictionary<string, EndpointSubscription> _subscriptions = new();
+    private readonly CancellationTokenSource _lifetime = new();
+    private int _consecutiveFailures;
+    private const int MaxConsecutiveFailures = 8;
 
     public HttpPollingService(IMarsApiClient apiClient, string ip, string port, string token, Action? onConnectionLost = null)
     {
@@ -49,133 +34,87 @@ public class HttpPollingService : IDisposable
         _port = port;
         _token = token;
         _onConnectionLost = onConnectionLost;
+        LifetimeToken = _lifetime.Token;
     }
+
+    internal CancellationToken LifetimeToken { get; }
 
     public void Subscribe(string endpoint, int intervalMs, Func<bool> isActive, Action<string, JsonElement?> onData)
     {
-        if (string.IsNullOrEmpty(endpoint) || intervalMs <= 0)
+        if (LifetimeToken.IsCancellationRequested || string.IsNullOrEmpty(endpoint) || intervalMs <= 0)
+            return;
+
+        if (_subscriptions.TryGetValue(endpoint, out var entry))
         {
+            entry.IntervalMs = Math.Min(entry.IntervalMs, intervalMs);
+            entry.Callbacks.Add((isActive, onData));
+            if (entry.LastPayload is { } payload && isActive())
+                onData(payload.Raw, payload.Json);
             return;
         }
 
-        var entry = _subscriptions.GetOrAdd(endpoint, ep =>
-        {
-            var newEntry = new EndpointSubscription(ep, intervalMs, isActive);
-            StartPollingLoop(newEntry, _generation);
-            return newEntry;
-        });
+        entry = new EndpointSubscription(intervalMs);
+        entry.Callbacks.Add((isActive, onData));
+        _subscriptions.Add(endpoint, entry);
+        _ = PollAsync(endpoint, entry, LifetimeToken);
+    }
 
-        // Update interval if the new one is shorter
-        if (intervalMs < entry.IntervalMs)
+    internal static JsonElement? ParsePayload(string raw)
+    {
+        try
         {
-            entry.IntervalMs = intervalMs;
+            using var document = JsonDocument.Parse(raw);
+            return document.RootElement.Clone();
         }
-
-        lock (entry.Callbacks)
+        catch (JsonException)
         {
-            entry.Callbacks.Add(onData);
-        }
-
-        // Immediately trigger with last known payload if active
-        if (isActive() && !string.IsNullOrEmpty(entry.LastRawPayload))
-        {
-            onData(entry.LastRawPayload, entry.LastJsonPayload);
+            return null;
         }
     }
 
-    private void StartPollingLoop(EndpointSubscription entry, int generation)
+    private async Task PollAsync(string endpoint, EndpointSubscription entry, CancellationToken ct)
     {
-        entry.Cts = new CancellationTokenSource();
-        var token = entry.Cts.Token;
-
-        Task.Run(async () =>
+        try
         {
-            while (!token.IsCancellationRequested && generation == _generation)
+            while (!ct.IsCancellationRequested)
             {
-                if (!entry.IsActive())
+                if (entry.Callbacks.Any(callback => callback.IsActive()))
                 {
-                    await Task.Delay(entry.IntervalMs, token);
-                    continue;
-                }
-
-                entry.IsRunning = true;
-                try
-                {
-                    var rawText = await _apiClient.FetchTextAsync(_ip, _port, _token, entry.Endpoint);
-                    Interlocked.Exchange(ref _consecutiveFailures, 0); // Reset on success
-                    
-                    entry.LastRawPayload = rawText;
-                    
-                    JsonElement? json = null;
+                    (string Raw, JsonElement? Json) payload;
                     try
                     {
-                        using var doc = JsonDocument.Parse(rawText);
-                        json = doc.RootElement.Clone();
+                        var raw = await _apiClient.FetchTextAsync(_ip, _port, _token, endpoint, ct);
+                        ct.ThrowIfCancellationRequested();
+                        _consecutiveFailures = 0;
+                        payload = (raw, ParsePayload(raw));
+                        entry.LastPayload = payload;
                     }
-                    catch { /* Not JSON */ }
-                    
-                    entry.LastJsonPayload = json;
+                    catch (Exception) when (!ct.IsCancellationRequested)
+                    {
+                        if (++_consecutiveFailures == MaxConsecutiveFailures)
+                            _onConnectionLost?.Invoke();
+                        entry.LastPayload = null;
+                        payload = (string.Empty, null);
+                    }
 
-                    lock (entry.Callbacks)
+                    foreach (var callback in entry.Callbacks.ToArray())
                     {
-                        foreach (var cb in entry.Callbacks)
-                        {
-                            if (entry.IsActive())
-                            {
-                                Dispatcher.UIThread.Post(() => cb(rawText, json));
-                            }
-                        }
+                        if (ct.IsCancellationRequested) break;
+                        if (callback.IsActive()) callback.Callback(payload.Raw, payload.Json);
                     }
-                }
-                catch (Exception)
-                {
-                    int currentFails = Interlocked.Increment(ref _consecutiveFailures);
-                    if (currentFails >= MaxConsecutiveFailures)
-                    {
-                        if (generation == _generation)
-                        {
-                            Dispatcher.UIThread.Post(() => _onConnectionLost?.Invoke());
-                        }
-                    }
-                    
-                    lock (entry.Callbacks)
-                    {
-                        foreach (var cb in entry.Callbacks)
-                        {
-                            if (entry.IsActive())
-                            {
-                                Dispatcher.UIThread.Post(() => cb(string.Empty, null));
-                            }
-                        }
-                    }
-                }
-                finally
-                {
-                    entry.IsRunning = false;
                 }
 
-                try
-                {
-                    await Task.Delay(entry.IntervalMs, token);
-                }
-                catch (TaskCanceledException) { }
+                await Task.Delay(entry.IntervalMs, ct);
             }
-        }, token);
-    }
-
-    public void StopAll()
-    {
-        Interlocked.Increment(ref _generation);
-        foreach (var sub in _subscriptions.Values)
-        {
-            sub.Cts?.Cancel();
-            sub.Cts?.Dispose();
         }
-        _subscriptions.Clear();
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
     }
 
     public void Dispose()
     {
-        StopAll();
+        if (LifetimeToken.IsCancellationRequested) return;
+        _lifetime.Cancel();
+        _lifetime.Dispose();
+        _subscriptions.Clear();
     }
 }

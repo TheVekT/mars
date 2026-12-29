@@ -1,10 +1,5 @@
 namespace Mars.Daemon.Services;
 
-/// <summary>
-/// Manages the daemon configuration file (server.conf).
-/// Responsible for all path resolution and config read/write operations.
-/// Supports a structured format with sections [Server.Params] and [Daemon.Config].
-/// </summary>
 public class DaemonConfigService
 {
     private readonly string _basePath;
@@ -17,20 +12,12 @@ public class DaemonConfigService
         _basePath = AppDomain.CurrentDomain.BaseDirectory;
     }
 
-    // -------------------------------------------------------------------------
-    // Path resolution
-    // -------------------------------------------------------------------------
-
-    /// <summary>Returns the directory where mars-server lives.</summary>
     public string ServerDirectory => Path.Combine(_basePath, "mars-server");
 
-    /// <summary>Returns the path to the modules directory.</summary>
     public string ModulesDirectory => Path.Combine(ServerDirectory, "modules");
 
-    /// <summary>Returns the absolute path to the server log file.</summary>
     public string LogPath => Path.Combine(ServerDirectory, "server.log");
 
-    /// <summary>Returns the path to the daemon configuration file.</summary>
     public string ConfigPath
     {
         get
@@ -44,11 +31,6 @@ public class DaemonConfigService
         }
     }
 
-    // -------------------------------------------------------------------------
-    // Config bootstrap
-    // -------------------------------------------------------------------------
-
-    /// <summary>Creates server.conf with default values if it does not exist.</summary>
     public void EnsureConfigExists()
     {
         var path = ConfigPath;
@@ -67,7 +49,6 @@ autostart = false
 disable_incompatible_modules = true
                 ";
             File.WriteAllText(path, defaults);
-            Console.WriteLine($"[Config] Default configuration created: {path}");
         }
         catch (Exception ex)
         {
@@ -75,11 +56,6 @@ disable_incompatible_modules = true
         }
     }
 
-    // -------------------------------------------------------------------------
-    // Section-based logic
-    // -------------------------------------------------------------------------
-
-    /// <summary>Returns the raw string under [Server.Params].</summary>
     public string GetPythonArgs()
     {
         EnsureConfigExists();
@@ -106,16 +82,20 @@ disable_incompatible_modules = true
         return string.Empty;
     }
 
-    /// <summary>Gets a specific argument value from the Python server parameters section.</summary>
     public string GetPythonArg(string key, string defaultValue)
     {
-        var args = GetPythonArgs().Split(' ', StringSplitOptions.RemoveEmptyEntries).ToList();
-        for (int i = 0; i < args.Count; i++)
+        return ReadPythonArg(GetPythonArgs(), key, defaultValue);
+    }
+
+    internal static string ReadPythonArg(string arguments, string key, string defaultValue)
+    {
+        var args = arguments.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        for (int i = 0; i < args.Length; i++)
         {
             if (args[i].Equals(key, StringComparison.OrdinalIgnoreCase))
             {
                 var values = new List<string>();
-                for (int j = i + 1; j < args.Count; j++)
+                for (int j = i + 1; j < args.Length; j++)
                 {
                     if (args[j].StartsWith("--")) break;
                     values.Add(args[j]);
@@ -126,7 +106,6 @@ disable_incompatible_modules = true
         return defaultValue;
     }
 
-    /// <summary>Updates or adds a Python server parameter with one or more values.</summary>
     public bool SetPythonArg(string key, string value)
     {
         EnsureConfigExists();
@@ -135,7 +114,6 @@ disable_incompatible_modules = true
             var rawArgs = GetPythonArgs();
             var args = rawArgs.Split(' ', StringSplitOptions.RemoveEmptyEntries).ToList();
 
-            // Find and remove existing key and its values
             for (int i = 0; i < args.Count; i++)
             {
                 if (args[i].Equals(key, StringComparison.OrdinalIgnoreCase))
@@ -147,7 +125,6 @@ disable_incompatible_modules = true
                 }
             }
 
-            // Add new key and value(s)
             args.Add(key);
             if (!string.IsNullOrWhiteSpace(value))
             {
@@ -165,7 +142,6 @@ disable_incompatible_modules = true
         }
     }
 
-    /// <summary>Removes a Python server parameter and all its associated values.</summary>
     public bool RemovePythonArg(string key)
     {
         EnsureConfigExists();
@@ -199,7 +175,6 @@ disable_incompatible_modules = true
         }
     }
 
-    /// <summary>Retrieves a daemon setting from the [Daemon.Config] section.</summary>
     public string GetDaemonSetting(string key, string defaultValue)
     {
         EnsureConfigExists();
@@ -224,7 +199,6 @@ disable_incompatible_modules = true
         return defaultValue;
     }
 
-    /// <summary>Updates or adds a daemon setting in the [Daemon.Config] section.</summary>
     public bool SetDaemonSetting(string key, string value)
     {
         EnsureConfigExists();
@@ -305,13 +279,8 @@ disable_incompatible_modules = true
         else
         {
             int end = nextSectionIndex == -1 ? lines.Count : nextSectionIndex;
-            // Remove everything between sectionIndex and end that isn't a comment or the header
             int removeStart = sectionIndex + 1;
-            int removeCount = end - removeStart;
             
-            // Actually, let's keep comments.
-            // We want to replace the FIRST non-comment non-empty line with newContent, 
-            // or add it if none exists.
             bool replaced = false;
             for (int i = removeStart; i < end; i++)
             {
@@ -320,7 +289,6 @@ disable_incompatible_modules = true
                 {
                     lines[i] = newContent;
                     replaced = true;
-                    // Remove any other non-comment lines in this section
                     for (int j = i + 1; j < end; j++)
                     {
                         if (!string.IsNullOrWhiteSpace(lines[j].Trim()) && !lines[j].Trim().StartsWith("#"))
@@ -340,19 +308,15 @@ disable_incompatible_modules = true
         File.WriteAllLines(ConfigPath, lines);
     }
 
-    /// <summary>Gets the autostart flag for the Python server.</summary>
     public bool GetAutostart() =>
         GetDaemonSetting("autostart", "true").Equals("true", StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>Sets the autostart flag for the Python server.</summary>
     public bool SetAutostart(bool enabled) =>
         SetDaemonSetting("autostart", enabled ? "true" : "false");
 
-    /// <summary>Gets whether incompatible modules should be automatically disabled.</summary>
     public bool GetDisableIncompatibleModules() =>
         GetDaemonSetting("disable_incompatible_modules", "true").Equals("true", StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>Sets whether incompatible modules should be automatically disabled.</summary>
     public bool SetDisableIncompatibleModules(bool enabled) =>
         SetDaemonSetting("disable_incompatible_modules", enabled ? "true" : "false");
 }

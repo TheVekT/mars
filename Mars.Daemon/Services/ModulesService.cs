@@ -11,9 +11,6 @@ using Mars.Shared.Models;
 
 namespace Mars.Daemon.Services;
 
-/// <summary>
-/// Manages the installation, listing, and deletion of MARS server modules.
-/// </summary>
 public class ModulesService
 {
     private readonly DaemonConfigService _config;
@@ -23,9 +20,6 @@ public class ModulesService
         _config = config;
     }
 
-    /// <summary>
-    /// Gets a list of all installed modules, including their status (enabled/disabled).
-    /// </summary>
     public List<ModuleInfo> GetModules()
     {
         var modules = new List<ModuleInfo>();
@@ -63,9 +57,6 @@ public class ModulesService
         return modules;
     }
 
-    /// <summary>
-    /// Deletes a module from the disk.
-    /// </summary>
     public bool DeleteModule(string packageName)
     {
         if (string.IsNullOrWhiteSpace(packageName) || packageName.Contains("..") || packageName.Contains("/") || packageName.Contains("\\"))
@@ -85,7 +76,6 @@ public class ModulesService
         try
         {
             Directory.Delete(modulePath, recursive: true);
-            Console.WriteLine($"[ModulesService] Successfully deleted module: {packageName}");
             return true;
         }
         catch (Exception ex)
@@ -95,10 +85,7 @@ public class ModulesService
         }
     }
 
-    /// <summary>
-    /// Installs modules by downloading the marketplace repository archive, extracting it, and copying the required packages.
-    /// </summary>
-    public async Task<bool> InstallModulesAsync(IEnumerable<string> packageNames)
+    public async Task<bool> InstallModulesAsync(IEnumerable<string> packageNames, CancellationToken cancellationToken = default)
     {
         var packagesToInstall = packageNames?.ToList() ?? new List<string>();
         if (!packagesToInstall.Any())
@@ -112,14 +99,16 @@ public class ModulesService
 
         try
         {
-            Console.WriteLine($"[ModulesService] Downloading marketplace archive from {repoZipUrl}");
+            using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
             using (var httpClient = new HttpClient())
             {
-                var zipBytes = await httpClient.GetByteArrayAsync(repoZipUrl);
-                await File.WriteAllBytesAsync(tempZipPath, zipBytes);
+                deadline.CancelAfter(httpClient.Timeout);
+                await using var source = await httpClient.GetStreamAsync(repoZipUrl, deadline.Token);
+                await using var destination = File.Create(tempZipPath);
+                await source.CopyToAsync(destination, deadline.Token);
             }
 
-            Console.WriteLine($"[ModulesService] Extracting archive to {tempExtractPath}");
+            cancellationToken.ThrowIfCancellationRequested();
             ZipFile.ExtractToDirectory(tempZipPath, tempExtractPath);
 
             var extractedModulesDir = Path.Combine(tempExtractPath, "mars-hub-main", "modules");
@@ -131,6 +120,7 @@ public class ModulesService
 
             foreach (var packageName in packagesToInstall)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 if (string.IsNullOrWhiteSpace(packageName) || packageName.Contains("..") || packageName.Contains("/") || packageName.Contains("\\"))
                 {
                     Console.WriteLine($"[ModulesService] Invalid package name: {packageName}");
@@ -152,7 +142,6 @@ public class ModulesService
                 {
                     if (Directory.Exists(targetModuleDir))
                     {
-                        Console.WriteLine($"[ModulesService] Removing existing module '{packageName}' before update.");
                         Directory.Delete(targetModuleDir, recursive: true);
                     }
 
@@ -161,7 +150,6 @@ public class ModulesService
                         Directory.CreateDirectory(_config.ModulesDirectory);
                     }
 
-                    Console.WriteLine($"[ModulesService] Installing module '{packageName}'.");
                     CopyDirectory(sourceModuleDir, targetModuleDir);
                 }
                 catch (Exception ex)
@@ -171,7 +159,7 @@ public class ModulesService
                 }
             }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
             Console.WriteLine($"[ModulesService] Error during module installation process: {ex.Message}");
             allSuccess = false;
@@ -207,9 +195,6 @@ public class ModulesService
         }
     }
 
-    /// <summary>
-    /// Checks all installed modules and disables those that are not compatible with the current system.
-    /// </summary>
     public void DisableIncompatibleModules()
     {
         var allModules = GetModules();
@@ -220,7 +205,6 @@ public class ModulesService
             if (module.Compatibility == null || !module.Compatibility.Any())
                 continue;
 
-            // Check if current platform is in the compatibility list
             bool isCompatible = module.Compatibility.Any(p => p.Equals(currentPlatform, StringComparison.OrdinalIgnoreCase) || p.Equals("all", StringComparison.OrdinalIgnoreCase));
             
             if (!isCompatible && !module.IsDisabled)
@@ -240,9 +224,6 @@ public class ModulesService
         return "unknown";
     }
 
-    /// <summary>
-    /// Reads the server configuration file and returns a list of disabled module package names.
-    /// </summary>
     private HashSet<string> GetDisabledModules()
     {
         var disabledModules = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -267,20 +248,16 @@ public class ModulesService
     }
 
 
-    /// <summary>
-    /// Updates the server configuration to enable or disable a module based on the provided ModuleInfo object.
-    /// </summary>
     public bool SetModuleState(ModuleInfo moduleInfo)
     {
         if (moduleInfo == null || string.IsNullOrWhiteSpace(moduleInfo.PackageName))
             return false;
 
-        var configPath = _config.ConfigPath;
         var disabledModules = GetDisabledModules();
         var isCurrentlyDisabled = disabledModules.Contains(moduleInfo.PackageName);
 
         if (moduleInfo.IsDisabled == isCurrentlyDisabled)
-            return true; // No change needed
+            return true;
 
         if (moduleInfo.IsDisabled)
         {
@@ -304,10 +281,6 @@ public class ModulesService
                 success = _config.RemovePythonArg("--disabled-modules");
             }
 
-            if (success)
-            {
-                Console.WriteLine($"[ModulesService] Module {moduleInfo.PackageName} state changed. Disabled: {moduleInfo.IsDisabled}");
-            }
             return success;
         }
         catch (Exception ex)

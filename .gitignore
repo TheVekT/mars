@@ -7,14 +7,8 @@
 
 # build outputs and user-specific files and folders
 Build/
-/Mars.CLI/bin/
-/Mars.CLI/obj/
-/Mars.Daemon/bin/
-/Mars.Daemon/obj/
-/Mars.Shared/bin/
-/Mars.Shared/obj/
-/Mars.UI/bin/
-/Mars.UI/obj/
+/Mars.*/bin/
+/Mars.*/obj/
 *.user
 *.suo
 *.rsuser

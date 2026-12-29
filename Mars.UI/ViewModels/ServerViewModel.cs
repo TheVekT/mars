@@ -14,16 +14,22 @@ using Mars.UI.Stores;
 
 namespace Mars.UI.ViewModels;
 
-public partial class ServerViewModel : ViewModelBase
+public partial class ServerViewModel : ViewModelBase, IDisposable
 {
-    private readonly ISettingsService _settingsService;
     private readonly IIpcClientService _ipcClientService;
     private readonly ILogReaderService _logReaderService;
     private readonly IMarketplaceService _marketplaceService;
     
     public AppStore AppStore { get; }
     
-    private readonly CancellationTokenSource _logCts = new();
+    private readonly CancellationTokenSource _lifetime = new();
+    private CancellationTokenSource? _logCts;
+    private string? _logPath;
+    private bool _pollingStarted;
+    private bool _initializing;
+    private bool _updatingNetworkFromDaemon;
+    private bool _disposed;
+    private const int MaxConsoleLogChars = 100_000;
 
     public Func<IEnumerable<MarketplaceModule>, Task<IEnumerable<string>>>? ShowMarketplaceDialogAsync { get; set; }
     public Func<string, Task<bool>>? ShowConfirmDialogAsync { get; set; }
@@ -62,46 +68,86 @@ public partial class ServerViewModel : ViewModelBase
         IMarketplaceService marketplaceService, 
         AppStore appStore)
     {
-        _settingsService = settingsService;
         _ipcClientService = ipcClientService;
         _logReaderService = logReaderService;
         _marketplaceService = marketplaceService;
         AppStore = appStore;
 
-        _settingsService.Initialize(this);
+        _updatingNetworkFromDaemon = true;
+        settingsService.Initialize(this);
+        _updatingNetworkFromDaemon = false;
 
-        InitializeAsync();
+        _ = InitializeAsync();
     }
 
     public void Dispose()
     {
-        _pollingCts.Cancel();
-        _pollingCts.Dispose();
-        _logCts.Cancel();
-        _logCts.Dispose();
+        if (_disposed) return;
+        _disposed = true;
+        _lifetime.Cancel();
+        _lifetime.Dispose();
+        _logCts?.Cancel();
+        _logCts?.Dispose();
         _networkDebounceCts?.Cancel();
-        _networkDebounceCts?.Dispose();
     }
 
     private async Task InitializeAsync()
     {
-        var status = await _ipcClientService.GetStatusAsync();
-        if (status == null)
+        if (_initializing || _disposed) return;
+        _initializing = true;
+        var ct = _lifetime.Token;
+        try
         {
-            IsDaemonConnected = false;
+            var status = await _ipcClientService.GetStatusAsync();
+            ct.ThrowIfCancellationRequested();
+            ApplyServerStatus(status?.State);
+            if (status == null) return;
+
+            await ReloadModulesAsync();
+            ct.ThrowIfCancellationRequested();
+            await GetServerNetworkInfoAsync(ct);
+            if (!_pollingStarted)
+            {
+                _pollingStarted = true;
+                _ = PollStatusAsync(ct);
+            }
+
+            var logPath = await _ipcClientService.GetLogPathAsync();
+            ct.ThrowIfCancellationRequested();
+            if (!string.IsNullOrEmpty(logPath) && logPath != _logPath)
+            {
+                _logCts?.Cancel();
+                _logCts?.Dispose();
+                _logCts = new CancellationTokenSource();
+                _logPath = logPath;
+                ConsoleLogs = string.Empty;
+                _logReaderService.StartTail(logPath, AppendConsoleLogs, _logCts.Token);
+            }
+            if (AppStore.AutoUpdateModules) await AutoUpdateModules();
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            if (!ct.IsCancellationRequested)
+                Console.Error.WriteLine($"[ServerViewModel] Initialization error: {ex.Message}");
+        }
+        finally
+        {
+            _initializing = false;
+        }
+    }
+
+    private void AppendConsoleLogs(string lines)
+    {
+        if (_disposed) return;
+        if (lines.Length >= MaxConsoleLogChars)
+        {
+            ConsoleLogs = lines[^MaxConsoleLogChars..];
             return;
         }
 
-        IsDaemonConnected = true;
-        await ReloadModulesAsync();
-        await GetServerNetworkInfoAsync();
-        StartStatusPolling();
-
-        var logPath = await _ipcClientService.GetLogPathAsync();
-        if (!string.IsNullOrEmpty(logPath))
-            _logReaderService.StartTail(logPath, lines => ConsoleLogs += lines, _logCts.Token);
-        if (AppStore.AutoUpdateModules)
-            await AutoUpdateModules();
+        var keep = Math.Min(ConsoleLogs.Length, MaxConsoleLogChars - lines.Length);
+        ConsoleLogs = string.Concat(ConsoleLogs.AsSpan(ConsoleLogs.Length - keep), lines.AsSpan());
     }
 
     private async Task ReloadModulesAsync()
@@ -109,12 +155,13 @@ public partial class ServerViewModel : ViewModelBase
         try
         {
             var moduleList = await _ipcClientService.GetModulesAsync();
+            if (_disposed) return;
             Modules.ReplaceRange(moduleList);
             UpdateModuleCounts();
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"[ServerViewModel] Initialization error: {ex.Message}");
+            Console.WriteLine($"[ServerViewModel] Could not reload modules: {ex.Message}");
         }
     }
 
@@ -130,14 +177,23 @@ public partial class ServerViewModel : ViewModelBase
         }
     }
 
-    private async Task GetServerNetworkInfoAsync()
+    private async Task GetServerNetworkInfoAsync(CancellationToken ct)
     {
         var ip = await _ipcClientService.GetHostAsync();
-        ServerIpAddress = ip != "0.0.0.0" ? ip : String.Empty;
         var port = await _ipcClientService.GetPortAsync();
-        ServerPort = port != "8000" ? port : String.Empty;
-        var isAutoruns = await _ipcClientService.GetAutostartAsync();
-        IsAutorunServer = isAutoruns;
+        var autostart = await _ipcClientService.GetAutostartAsync();
+        ct.ThrowIfCancellationRequested();
+        _updatingNetworkFromDaemon = true;
+        try
+        {
+            ServerIpAddress = ip != "0.0.0.0" ? ip : string.Empty;
+            ServerPort = port != "8000" ? port : string.Empty;
+            IsAutorunServer = autostart;
+        }
+        finally
+        {
+            _updatingNetworkFromDaemon = false;
+        }
     }
 
     [RelayCommand]
@@ -211,13 +267,6 @@ public partial class ServerViewModel : ViewModelBase
 
         var availableUpdates = _marketplaceService.GetAvailableUpdates(installedModules, registeredModules);
 
-        if (availableUpdates.Count == 0)
-        {
-            // You might want to show a message that no updates are available, 
-            // but for now we just open the empty marketplace or maybe we don't.
-            // Let's open it anyway so the user sees it's empty.
-        }
-
         var packagesToInstall = await ShowMarketplaceDialogAsync(availableUpdates);
 
         if (packagesToInstall != null && System.Linq.Enumerable.Any(packagesToInstall))
@@ -237,7 +286,8 @@ public partial class ServerViewModel : ViewModelBase
         var packagesToInstall = new List<string>();
         foreach (var package in availableUpdates)
             if (package.Status == MarketplaceModuleStatus.Update) packagesToInstall.Add(package.Info.PackageName);
-        await _ipcClientService.InstallModuleAsync(packagesToInstall);
+        if (!_disposed && packagesToInstall.Count > 0)
+            await _ipcClientService.InstallModuleAsync(packagesToInstall);
     }
 
     private void NotifyModuleChanged(ModuleInfo module)
@@ -258,81 +308,76 @@ public partial class ServerViewModel : ViewModelBase
 
     private void DebounceNetworkUpdate()
     {
+        if (_disposed || _updatingNetworkFromDaemon) return;
         _networkDebounceCts?.Cancel();
         _networkDebounceCts = new CancellationTokenSource();
-        var token = _networkDebounceCts.Token;
-
-        Task.Run(async () =>
-        {
-            try
-            {
-                await Task.Delay(1000, token);
-                if (token.IsCancellationRequested) return;
-
-                var ip = string.IsNullOrWhiteSpace(ServerIpAddress) ? "0.0.0.0" : ServerIpAddress;
-                var port = string.IsNullOrWhiteSpace(ServerPort) ? "8000" : ServerPort;
-
-                await _ipcClientService.SetHostAsync(ip);
-                await _ipcClientService.SetPortAsync(port);
-                await _ipcClientService.SetAutostartAsync(IsAutorunServer);
-                
-                Console.WriteLine($"[ServerViewModel] Network info updated: {ip}:{port}; Auto start set to {IsAutorunServer}");
-            }
-            catch (TaskCanceledException) { }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"[ServerViewModel] Error updating network info: {ex.Message}");
-            }
-        }, token);
-    }
-    
-    private readonly CancellationTokenSource _pollingCts = new();
-    
-    private void StartStatusPolling()
-    {
-        Task.Run(async () =>
-        {
-            using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(500));
-
-            try {
-                while (await timer.WaitForNextTickAsync(_pollingCts.Token))
-                    await UpdateServerStatusAsync();
-            }
-            catch (OperationCanceledException){
-                Console.WriteLine("[ServerViewModel] Status polling stopped.");
-            }
-        }, _pollingCts.Token);
+        _ = UpdateNetworkAsync(_networkDebounceCts);
     }
 
-    private async Task UpdateServerStatusAsync()
+    private async Task UpdateNetworkAsync(CancellationTokenSource debounce)
     {
+        var ct = debounce.Token;
         try
         {
-            var status = await _ipcClientService.GetStatusAsync();
-            
-            if (status == null)
-            {
-                IsDaemonConnected = false;
-                IsServerRunning = false; 
-                return;
-            }
-            
-            IsDaemonConnected = true;
-            IsServerRunning = status.State == "Running" || status.State == "Starting..." || status.State == "Error" || status.State == "Stopping...";
-            ServerStatus = status.State switch
-            {
-                "Stopped" => LocalizationService.Instance["ServerPage.Status.Stopped"],
-                "Starting..." => LocalizationService.Instance["ServerPage.Status.Starting"],
-                "Stopping..." => LocalizationService.Instance["ServerPage.Status.Stopping"],
-                "Running" => LocalizationService.Instance["ServerPage.Status.Running"],
-                "Error" => LocalizationService.Instance["ServerPage.Status.Error"],
-                _ => LocalizationService.Instance["ServerPage.Status.Unknown"]
-            };
+            await Task.Delay(1000, ct);
+            ct.ThrowIfCancellationRequested();
+            var ip = string.IsNullOrWhiteSpace(ServerIpAddress) ? "0.0.0.0" : ServerIpAddress;
+            var port = string.IsNullOrWhiteSpace(ServerPort) ? "8000" : ServerPort;
+            var autostart = IsAutorunServer;
+
+            await _ipcClientService.SetHostAsync(ip);
+            ct.ThrowIfCancellationRequested();
+            await _ipcClientService.SetPortAsync(port);
+            ct.ThrowIfCancellationRequested();
+            await _ipcClientService.SetAutostartAsync(autostart);
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (Exception ex)
         {
-            Console.WriteLine($"[ServerViewModel] Error polling status: {ex.Message}");
-            IsDaemonConnected = false;
+            Console.Error.WriteLine($"[ServerViewModel] Error updating network info: {ex.Message}");
         }
+        finally
+        {
+            if (ReferenceEquals(_networkDebounceCts, debounce)) _networkDebounceCts = null;
+            debounce.Dispose();
+        }
+    }
+
+    private async Task PollStatusAsync(CancellationToken ct)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(500));
+        try
+        {
+            while (await timer.WaitForNextTickAsync(ct))
+            {
+                try
+                {
+                    var status = await _ipcClientService.GetStatusAsync();
+                    ct.ThrowIfCancellationRequested();
+                    ApplyServerStatus(status?.State);
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    Console.Error.WriteLine($"[ServerViewModel] Error polling status: {ex.Message}");
+                    ApplyServerStatus(null);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+    }
+
+    private void ApplyServerStatus(string? state)
+    {
+        IsDaemonConnected = state != null;
+        IsServerRunning = state is "Running" or "Starting..." or "Error" or "Stopping...";
+        ServerStatus = LocalizationService.Instance[state switch
+        {
+            "Stopped" => "ServerPage.Status.Stopped",
+            "Starting..." => "ServerPage.Status.Starting",
+            "Stopping..." => "ServerPage.Status.Stopping",
+            "Running" => "ServerPage.Status.Running",
+            "Error" => "ServerPage.Status.Error",
+            _ => "ServerPage.Status.Unknown"
+        }];
     }
 }

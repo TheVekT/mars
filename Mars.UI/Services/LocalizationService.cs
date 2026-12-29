@@ -25,7 +25,7 @@ public interface ILocalizationService
 
 public class LocalizationService : ObservableObject, ILocalizationService
 {
-    public static LocalizationService Instance { get; internal set; }
+    public static LocalizationService Instance { get; internal set; } = null!;
 
     private Dictionary<string, string> _translations = new Dictionary<string, string>();
     
@@ -61,7 +61,6 @@ public class LocalizationService : ObservableObject, ILocalizationService
 
         if (!Directory.Exists(_languagesRoot))
         {
-            // Базовый фоллбэк, если папка не найдена
             languages.Add(new LanguageModel { Name = "English", Code = "en-US" });
             return languages;
         }
@@ -78,7 +77,6 @@ public class LocalizationService : ObservableObject, ILocalizationService
 
                 if (langData?.Meta != null)
                 {
-                    // Достаем имя и код из метадата
                     langData.Meta.TryGetValue("Name", out var name);
                     langData.Meta.TryGetValue("LanguageCode", out var code);
 
@@ -90,11 +88,13 @@ public class LocalizationService : ObservableObject, ILocalizationService
             }
             catch
             {
-                // Если файл битый, просто идем дальше
                 continue;
             }
         }
         
+        if (languages.Count == 0)
+            languages.Add(new LanguageModel { Name = "English", Code = "en-US" });
+
         return languages
             .OrderByDescending(l => _builtInLanguageCodes.Contains(l.Code))
             .ThenBy(l => l.Name)
@@ -132,7 +132,6 @@ public class LocalizationService : ObservableObject, ILocalizationService
             }
             catch
             {
-                // Если файл битый или занят другим процессом — просто пропускаем его
                 continue;
             }
         }
@@ -154,7 +153,6 @@ public class LocalizationService : ObservableObject, ILocalizationService
             }
             catch
             {
-                 // Fallback logic for encoding if needed...
                 _translations = new Dictionary<string, string>();
             }
         }
@@ -168,7 +166,7 @@ public class LocalizationService : ObservableObject, ILocalizationService
 
     private class LanguageFile
     {
-        public Dictionary<string, string> Meta { get; set; }
-        public Dictionary<string, string> Translations { get; set; }
+        public Dictionary<string, string>? Meta { get; set; }
+        public Dictionary<string, string>? Translations { get; set; }
     }
 }

@@ -3,8 +3,10 @@ using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using Avalonia.Input.Platform;
+using Avalonia.Threading;
 
 namespace Mars.UI.Services;
 
@@ -14,13 +16,14 @@ public class RemoteControlService : IRemoteControlService
     private ClientWebSocket? _audioWs;
     private ClientWebSocket? _clipboardWs;
     private CancellationTokenSource? _cts;
+    private ChannelWriter<byte[]>? _commandWriter;
     
     private VideoFrameDecoder? _decoder;
     private AudioPcmPlayer? _audioPlayer;
 
     private bool _isAudioEnabled;
-    private bool _isClipboardSyncEnabled;
-    private string _lastClipboardText = "";
+    private volatile bool _isClipboardSyncEnabled;
+    private volatile string _lastClipboardText = "";
     private string? _serverAddress;
     private string? _serverQuery;
 
@@ -31,37 +34,50 @@ public class RemoteControlService : IRemoteControlService
     public async Task ConnectAsync(string ip, string port, string token)
     {
         Disconnect();
-        
-        _cts = new CancellationTokenSource();
-        _serverAddress = $"{ip}:{port}";
-        _serverQuery = string.IsNullOrEmpty(token) ? "" : $"?token={token}";
-        
-        // Start FFmpeg decoder for video
-        _decoder = new VideoFrameDecoder();
-        _decoder.OnFrame += (data, w, h) => OnVideoFrame?.Invoke(data, w, h);
-        _decoder.Start();
-        
-        // Start ffplay for audio
-        _audioPlayer = new AudioPcmPlayer();
-        _audioPlayer.Start();
-        _audioPlayer.SetMuted(!_isAudioEnabled);
-        
-        _videoWs = new ClientWebSocket();
-        
-        string query = _serverQuery;
-        var videoUri = new Uri($"ws://{_serverAddress}/ws/v1/remote/stream{query}");
+        var cts = new CancellationTokenSource();
+        _cts = cts;
+        var ct = cts.Token;
+        var address = _serverAddress = $"{ip}:{port}";
+        var query = _serverQuery = string.IsNullOrEmpty(token) ? "" : $"?token={Uri.EscapeDataString(token)}";
 
-        await _videoWs.ConnectAsync(videoUri, _cts.Token);
-        _ = Task.Run(() => ReceiveVideoLoop(_videoWs, _cts.Token));
-        
-        // Connect audio WS
-        _audioWs = new ClientWebSocket();
-        var audioUri = new Uri($"ws://{_serverAddress}/ws/v1/remote/audio{query}");
-        await _audioWs.ConnectAsync(audioUri, _cts.Token);
-        _ = Task.Run(() => ReceiveAudioLoop(_audioWs, _cts.Token));
+        try
+        {
+            var decoder = _decoder = new VideoFrameDecoder();
+            decoder.OnFrame += (data, w, h) =>
+            {
+                if (!ct.IsCancellationRequested) OnVideoFrame?.Invoke(data, w, h);
+            };
+            decoder.Start();
+
+            var audio = _audioPlayer = new AudioPcmPlayer();
+            audio.Start();
+            audio.SetMuted(!_isAudioEnabled);
+
+            var video = _videoWs = new ClientWebSocket();
+            await video.ConnectAsync(new Uri($"ws://{address}/ws/v1/remote/stream{query}"), ct);
+            ct.ThrowIfCancellationRequested();
+            var commands = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(256)
+            {
+                SingleReader = true,
+                FullMode = BoundedChannelFullMode.Wait
+            });
+            _commandWriter = commands.Writer;
+            _ = SendCommandsAsync(video, commands, ct);
+            _ = Task.Run(() => ReceiveVideoLoop(video, decoder, ct), ct);
+
+            var audioSocket = _audioWs = new ClientWebSocket();
+            await audioSocket.ConnectAsync(new Uri($"ws://{address}/ws/v1/remote/audio{query}"), ct);
+            ct.ThrowIfCancellationRequested();
+            _ = Task.Run(() => ReceiveAudioLoop(audioSocket, audio, ct), ct);
+        }
+        catch
+        {
+            if (ReferenceEquals(_cts, cts)) Disconnect();
+            throw;
+        }
     }
 
-    private async Task ReceiveVideoLoop(ClientWebSocket ws, CancellationToken ct)
+    private async Task ReceiveVideoLoop(ClientWebSocket ws, VideoFrameDecoder decoder, CancellationToken ct)
     {
         var buffer = new byte[65536];
         try
@@ -72,17 +88,27 @@ public class RemoteControlService : IRemoteControlService
                 if (result.MessageType == WebSocketMessageType.Close)
                     break;
                 
-                if (result.MessageType == WebSocketMessageType.Binary && _decoder != null)
+                if (result.MessageType == WebSocketMessageType.Binary)
                 {
-                    _decoder.Feed(buffer, 0, result.Count);
+                    decoder.Feed(buffer, 0, result.Count);
                 }
             }
         }
-        catch (OperationCanceledException) { }
-        catch (Exception) { }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception ex) when (ex is WebSocketException or ObjectDisposedException) { }
+        finally
+        {
+            if (!ct.IsCancellationRequested)
+            {
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (ReferenceEquals(_videoWs, ws)) Disconnect();
+                });
+            }
+        }
     }
 
-    private async Task ReceiveAudioLoop(ClientWebSocket ws, CancellationToken ct)
+    private async Task ReceiveAudioLoop(ClientWebSocket ws, AudioPcmPlayer audio, CancellationToken ct)
     {
         var buffer = new byte[4096];
         try
@@ -93,9 +119,9 @@ public class RemoteControlService : IRemoteControlService
                 if (result.MessageType == WebSocketMessageType.Close)
                     break;
                 
-                if (result.MessageType == WebSocketMessageType.Binary && _audioPlayer != null)
+                if (result.MessageType == WebSocketMessageType.Binary)
                 {
-                    _audioPlayer.Feed(buffer, 0, result.Count);
+                    audio.Feed(buffer, 0, result.Count);
                 }
             }
         }
@@ -105,61 +131,62 @@ public class RemoteControlService : IRemoteControlService
 
     public void Disconnect()
     {
-        _cts?.Cancel();
-        
-        // Run blocking disposals in background to avoid freezing UI
+        var cts = _cts;
+        _cts = null;
+        cts?.Cancel();
+        _commandWriter?.TryComplete();
+        _commandWriter = null;
+        _videoWs?.Dispose();
+        _audioWs?.Dispose();
+        _clipboardWs?.Dispose();
+        _videoWs = _audioWs = _clipboardWs = null;
+        _serverAddress = _serverQuery = null;
+        _lastClipboardText = "";
+        cts?.Dispose();
+
         var decoder = _decoder;
         var audio = _audioPlayer;
         _decoder = null;
         _audioPlayer = null;
-        
-        Task.Run(() => {
-            decoder?.Dispose();
-            audio?.Dispose();
-        });
-
-        _ = CloseWebSocketAsync(_videoWs);
-        _ = CloseWebSocketAsync(_audioWs);
-        _ = CloseWebSocketAsync(_clipboardWs);
-        
-        _videoWs = null;
-        _audioWs = null;
-        _clipboardWs = null;
-    }
-
-    private async Task CloseWebSocketAsync(ClientWebSocket? ws)
-    {
-        if (ws != null)
+        if (decoder != null || audio != null)
         {
-            try
+            _ = Task.Run(() =>
             {
-                if (ws.State == WebSocketState.Open || ws.State == WebSocketState.CloseReceived)
-                    await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "Closing", CancellationToken.None);
-            }
-            catch { }
-            finally
-            {
-                ws.Dispose();
-            }
+                decoder?.Dispose();
+                audio?.Dispose();
+            });
         }
     }
 
     public void SendCommand(object command)
     {
-        if (_videoWs?.State == WebSocketState.Open)
+        if (IsConnected && _commandWriter is { } writer &&
+            !writer.TryWrite(JsonSerializer.SerializeToUtf8Bytes(command)))
         {
-            try
+            // Closing the session is safer than delivering an incomplete sequence of input events.
+            Disconnect();
+        }
+    }
+
+    private async Task SendCommandsAsync(ClientWebSocket socket, Channel<byte[]> commands, CancellationToken ct)
+    {
+        try
+        {
+            await foreach (var command in commands.Reader.ReadAllAsync(ct).ConfigureAwait(false))
+                await socket.SendAsync(new ArraySegment<byte>(command), WebSocketMessageType.Text, true, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception ex) when (ex is WebSocketException or ObjectDisposedException) { }
+        finally
+        {
+            commands.Writer.TryComplete();
+            if (!ct.IsCancellationRequested)
             {
-                string json = JsonSerializer.Serialize(command);
-                var bytes = Encoding.UTF8.GetBytes(json);
-                // Fire and forget for commands is okay as they are sequenced by the socket itself,
-                // but we wrap in Task.Run to ensure we don't block the caller if the buffer is full.
-                _ = Task.Run(async () => {
-                    try { await _videoWs.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, CancellationToken.None); }
-                    catch { }
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (ReferenceEquals(_videoWs, socket)) Disconnect();
                 });
             }
-            catch { }
         }
     }
 
@@ -175,24 +202,41 @@ public class RemoteControlService : IRemoteControlService
     public void SetClipboardSync(bool enabled)
     {
         _isClipboardSyncEnabled = enabled;
-        if (enabled && _clipboardWs == null && _serverAddress != null)
-            _ = Task.Run(ConnectClipboardAsync);
-        else if (!enabled)
-            _ = CloseWebSocketAsync(_clipboardWs);
+        if (!enabled)
+        {
+            _clipboardWs?.Dispose();
+            _clipboardWs = null;
+            return;
+        }
+
+        if (_clipboardWs == null && _serverAddress != null && _cts is { } cts)
+        {
+            var socket = new ClientWebSocket();
+            _clipboardWs = socket;
+            _ = RunClipboardAsync(socket, $"ws://{_serverAddress}/ws/v1/clipboard/stream{_serverQuery}", cts.Token);
+        }
     }
 
-    private async Task ConnectClipboardAsync()
+    private async Task RunClipboardAsync(ClientWebSocket socket, string uri, CancellationToken ct)
     {
-        if (_cts == null || _serverAddress == null) return;
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct);
         try
         {
-            _clipboardWs = new ClientWebSocket();
-            var uri = new Uri($"ws://{_serverAddress}/ws/v1/clipboard/stream{_serverQuery}");
-            await _clipboardWs.ConnectAsync(uri, _cts.Token);
-            _ = Task.Run(() => ClipboardReceiveLoop(_clipboardWs, _cts.Token));
-            _ = Task.Run(() => ClipboardSendLoop(_clipboardWs, _cts.Token));
+            await socket.ConnectAsync(new Uri(uri), lifetime.Token);
+            lifetime.Token.ThrowIfCancellationRequested();
+            var receive = ClipboardReceiveLoop(socket, lifetime.Token);
+            var send = ClipboardSendLoop(socket, lifetime.Token);
+            await Task.WhenAny(receive, send);
+            lifetime.Cancel();
+            await Task.WhenAll(receive, send);
         }
-        catch { _clipboardWs = null; }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception ex) when (ex is WebSocketException or ObjectDisposedException) { }
+        finally
+        {
+            if (ReferenceEquals(_clipboardWs, socket)) _clipboardWs = null;
+            socket.Dispose();
+        }
     }
 
     private async Task ClipboardReceiveLoop(ClientWebSocket ws, CancellationToken ct)
@@ -213,9 +257,10 @@ public class RemoteControlService : IRemoteControlService
                         doc.RootElement.TryGetProperty("text", out var text))
                     {
                         string newText = text.GetString() ?? "";
-                        _lastClipboardText = newText;
                         await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(async () =>
                         {
+                            if (ct.IsCancellationRequested || !ReferenceEquals(_clipboardWs, ws)) return;
+                            _lastClipboardText = newText;
                             var clipboard = Avalonia.Application.Current?.ApplicationLifetime is 
                                 Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime desktop
                                 ? desktop.MainWindow?.Clipboard : null;
@@ -247,6 +292,7 @@ public class RemoteControlService : IRemoteControlService
                         currentText = await clipboard.TryGetTextAsync();
                 });
                 
+                if (ct.IsCancellationRequested || !ReferenceEquals(_clipboardWs, ws)) return;
                 if (currentText != null && currentText != _lastClipboardText)
                 {
                     _lastClipboardText = currentText;

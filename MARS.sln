@@ -8,6 +8,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Mars.CLI", "Mars.CLI\Mars.C
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Mars.UI", "Mars.UI\Mars.UI.csproj", "{BA3EA639-90CF-420A-9F36-9FD85E99BB2D}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Mars.Tests", "Mars.Tests\Mars.Tests.csproj", "{9E1F6A41-3F4F-41CA-AE96-368EE8EEE27A}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -30,5 +32,9 @@ Global
 		{BA3EA639-90CF-420A-9F36-9FD85E99BB2D}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{BA3EA639-90CF-420A-9F36-9FD85E99BB2D}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{BA3EA639-90CF-420A-9F36-9FD85E99BB2D}.Release|Any CPU.Build.0 = Release|Any CPU
+		{9E1F6A41-3F4F-41CA-AE96-368EE8EEE27A}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{9E1F6A41-3F4F-41CA-AE96-368EE8EEE27A}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{9E1F6A41-3F4F-41CA-AE96-368EE8EEE27A}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{9E1F6A41-3F4F-41CA-AE96-368EE8EEE27A}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 EndGlobal

@@ -22,6 +22,7 @@ public interface ILogReaderService
 
 public class LogReaderService : ILogReaderService
 {
+    private const long MaxTailReadBytes = 400_000;
     public async Task<string> ReadAllAsync(string path)
     {
         if (!File.Exists(path)) return string.Empty;
@@ -42,56 +43,39 @@ public class LogReaderService : ILogReaderService
 
     public void StartTail(string path, Action<string> onNewLines, CancellationToken ct)
     {
-        Task.Run(async () =>
+        _ = Task.Run(async () =>
         {
             long lastPosition = 0;
-
-            // First read: catch up with existing content
-            if (File.Exists(path))
-            {
-                var initialContent = await ReadAllAsync(path);
-                if (!string.IsNullOrEmpty(initialContent))
-                {
-                    var snapshot = initialContent;
-                    Dispatcher.UIThread.Post(() => onNewLines?.Invoke(snapshot));
-                    lastPosition = new FileInfo(path).Length;
-                }
-            }
-
             while (!ct.IsCancellationRequested)
             {
                 try
                 {
                     if (File.Exists(path))
                     {
-                        var fileInfo = new FileInfo(path);
-                        
-                        if (fileInfo.Length > lastPosition)
+                        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                        long length = stream.Length;
+                        if (length < lastPosition) lastPosition = 0;
+                        stream.Position = Math.Max(lastPosition, length - MaxTailReadBytes);
+                        using var reader = new StreamReader(stream, Encoding.UTF8);
+                        var content = await reader.ReadToEndAsync(ct);
+                        lastPosition = stream.Position;
+                        if (content.Length != 0)
                         {
-                            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                            stream.Position = lastPosition;
-                            
-                            using var reader = new StreamReader(stream, Encoding.UTF8);
-                            var newContent = await reader.ReadToEndAsync();
-                            
-                            if (!string.IsNullOrEmpty(newContent))
+                            Dispatcher.UIThread.Post(() =>
                             {
-                                var snapshot = newContent;
-                                Dispatcher.UIThread.Post(() => onNewLines?.Invoke(snapshot));
-                            }
-                            
-                            lastPosition = stream.Position;
-                        }
-                        else if (fileInfo.Length < lastPosition)
-                        {
-                            // File was probably truncated or rotated
-                            lastPosition = 0;
+                                if (!ct.IsCancellationRequested) onNewLines(content);
+                            });
                         }
                     }
+                    else
+                    {
+                        lastPosition = 0;
+                    }
                 }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
                 catch (Exception ex)
                 {
-                    Console.WriteLine($"[LogReaderService] Tail error: {ex.Message}");
+                    Console.Error.WriteLine($"[LogReaderService] Tail error: {ex.Message}");
                 }
 
                 await Task.Delay(1000, ct);

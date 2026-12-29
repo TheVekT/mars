@@ -11,7 +11,7 @@ Unlike traditional monolithic remote administration tools, MARS uses a "Conventi
 
 ## Dependencies & Architecture
 
-The MARS core engine is **self-contained**. It utilizes an embedded, portable Python environment that is extracted during the build process, meaning the host system does not need Python pre-installed.
+Native MARS packages include self-contained .NET applications and a portable Python environment. They do not require a system installation of .NET or Python.
 
 ### Modular Dependencies
 While the core requires no external dependencies, specific hardware-interacting modules may rely on system-level tools:
@@ -39,7 +39,7 @@ For advanced users who prefer standalone binaries without automated installation
 
 **Requirements for raw binaries:**
 - You must manually execute the daemon executable with Administrator/Root privileges.
-- On Linux, you must manually grant execution permissions (`chmod +x`) to the C# binaries.
+- On Linux, extract the `tar.gz` with a tool that preserves executable permissions.
 - You must manually install ffmpeg and ensure it is available in your system's PATH for both the server machine and the client machine.
 
 ## MARS Hub (Module Marketplace)
@@ -49,32 +49,43 @@ MARS features an official [Module Marketplace (MARS Hub)](https://github.com/The
 - **Direct Installation:** Browse and install modules directly from the MARS UI.
 - **Contribute:** Add your own Python-based modules to the marketplace to share with others.
 
-## Building from Source
-To keep the git repository lightweight, the large portable Python runtimes are excluded from version control. You must download them manually before building the project.
+## Development
 
-1. **Clone the repository:**
-   ```bash
-   git clone https://github.com/TheVekT/mars.git
-   cd mars
-   ```
+Use the .NET 8 SDK and Python 3.12. Building and testing does not require either portable runtime archive. .NET builds go to each project's `bin/` directory rather than one shared output folder.
 
-2. **Download the Python Runtimes** (`win64.zip` and `linux.tar.gz`) from the [Releases](../../releases) page.
+```sh
+dotnet build MARS.sln
+dotnet test MARS.sln
+cd mars-server
+python -m pip install -r requirements.txt
+python -m unittest discover -s tests -v
+```
 
-3. **Place both archives** directly into the `/python-runtime/` directory. Do not extract them; the MSBuild pipeline handles extraction automatically.
+`Mars.UI` and `Mars.CLI` manage the local `Mars.Daemon` through shared IPC contracts in `Mars.Shared`. The daemon supervises the Python server, which owns HTTP/WebSocket routing and Python module discovery. Run the daemon from a native package when developing UI/CLI features that require a live server.
 
-4. **Build the solution** using the .NET 8 SDK:
+## Native packages
 
-   **For Windows:**
-   ```bash
-   dotnet publish Mars.sln -c Release -r win-x64 --self-contained true /p:PublishSingleFile=false
-   ```
+Build on the x64 OS you are targeting. Each command publishes the UI, CLI, and daemon separately, combines them into one package, and runs CLI and Python schema smoke tests using the packaged binaries and runtime.
 
-   **For Linux:**
-   ```bash
-   dotnet publish Mars.sln -c Release -r linux-x64 --self-contained true /p:PublishSingleFile=false
-   ```
+**Windows (PowerShell):**
 
-The compiled output, including the bundled Python runtime and server code, will be located in `Build/Release/<runtime>/`.
+```powershell
+python .\scripts\publish.py win-x64 --version 1.0.0 --download-runtime
+```
+
+**Linux (Bash):**
+
+```bash
+python3.12 scripts/publish.py linux-x64 --version 1.0.0 --download-runtime
+```
+
+For an offline runtime input, put the matching asset from [v1.0.0](../../releases/tag/v1.0.0) at `python-runtime/win64.zip` or `python-runtime/linux.tar.gz` and omit `--download-runtime`. The script verifies the archive against its pinned SHA-256. Restoring .NET dependencies still requires a NuGet cache or feed.
+
+The installer input is `artifacts/publish/<rid>/`; the ZIP or tar.gz is written beside it. Move or remove the previous staging directory before republishing that RID. The package preserves the previous top-level executable names and `mars-server`/`python-runtime` paths. Point the Inno Setup draft at `artifacts/publish/win-x64/` and stage `artifacts/publish/linux-x64/` for the nFPM draft. The GitHub Actions workflow tests and uploads both native archives, but does not publish a GitHub release or build service installers.
+
+### Updating later
+
+The staging directory is the input for a future updater, not a place to run a persistent installation. Publish does not include local modules, config, logs, or cached Python bytecode from the working tree. Keep the application identity and version scheme stable before producing the first Velopack release. Installing updates will also need service stop/restart, migration of existing modules and logs out of the versioned application directory, and isolation of module dependencies from the bundled Python runtime. Velopack feeds, package signing, and delta packages are not implemented here.
 
 ## License
-This project is licensed under the MIT License - see the [LICENSE](LICENSE.txt) file for details.
+This project is licensed under the MIT License; see [LICENSE](LICENSE).
